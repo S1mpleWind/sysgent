@@ -1,0 +1,89 @@
+"""gRPC subscriber that receives IO latency metrics from the daemon."""
+import threading
+import time
+from collections import deque
+
+import grpc
+
+from agent.grpc_client import agent_pb2
+from agent.grpc_client import agent_pb2_grpc
+
+
+class IOMetricsSubscriber:
+    """gRPC client that continuously receives IO latency snapshots."""
+
+    def __init__(self, server_address="localhost:50051"):
+        self.server_address = server_address
+        self.channel = grpc.insecure_channel(server_address)
+        self.stub = agent_pb2_grpc.MetricsStub(self.channel)
+        self._latest_snapshot = None
+        self._history = deque(maxlen=60)  # 60 seconds sliding window
+        self._lock = threading.Lock()
+        self._connected = False
+
+    def start_streaming(self):
+        """Start a background thread that continuously receives data."""
+        def _receive():
+            try:
+                # Use default 1000ms interval
+                for snapshot in self.stub.StreamMetrics(
+                    agent_pb2.StreamRequest(interval_ms=1000)
+                ):
+                    with self._lock:
+                        self._latest_snapshot = snapshot
+                        self._history.append(snapshot)
+                        self._connected = True
+            except grpc.RpcError as e:
+                print(f"[Subscriber] gRPC stream error: {e.code()}: {e.details()}")
+                self._connected = False
+            except Exception as e:
+                print(f"[Subscriber] Unexpected error: {e}")
+                self._connected = False
+
+        thread = threading.Thread(target=_receive, daemon=True, name="grpc-receiver")
+        thread.start()
+
+    def get_formatted_histogram(self) -> str:
+        """Return current IO latency data as a formatted Markdown string."""
+        with self._lock:
+            if not self._latest_snapshot:
+                return "**暂无数据**（守护进程未连接或尚未收到数据）"
+
+            snapshot = self._latest_snapshot
+            lines = []
+            lines.append("### 📊 实时 IO 延迟概览")
+            lines.append("")
+            lines.append(
+                "| 进程 | PID | IO 请求数 | P50(μs) | P99(μs) | "
+                "平均(μs) | 最大(μs) | 延迟分布 |"
+            )
+            lines.append(
+                "|------|-----|----------|---------|---------|"
+                "---------|---------|---------|"
+            )
+
+            if not snapshot.processes:
+                lines.append("| （无活跃 IO 进程） |")
+            else:
+                for proc in snapshot.processes:
+                    buckets_str = " ".join(
+                        [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
+                    )
+                    lines.append(
+                        f"| {proc.comm} | {proc.pid} | {proc.total_io_count} | "
+                        f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                        f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
+                        f"{buckets_str} |"
+                    )
+
+            return "\n".join(lines)
+
+    def get_latest_snapshot(self):
+        """Get the latest raw snapshot."""
+        with self._lock:
+            return self._latest_snapshot
+
+    @property
+    def is_connected(self) -> bool:
+        """Check if the subscriber has received at least one snapshot."""
+        return self._connected

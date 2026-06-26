@@ -1,0 +1,30 @@
+syntax = "proto3";
+package agent;
+
+option go_package = "github.com/S1mpleWind/sysgent/daemon/api/gen";
+
+service Metrics {
+  // 服务端流式推送指标快照
+  rpc StreamMetrics(StreamRequest) returns (stream MetricsSnapshot);
+}
+
+message StreamRequest {
+  int32 interval_ms = 1;  // 聚合推送间隔（毫秒）
+}
+
+message MetricsSnapshot {
+  int64 timestamp_unix_ns = 1;
+  repeated ProcessIOData processes = 2;
+}
+
+message ProcessIOData {
+  int32 pid = 1;
+  string comm = 2;
+  int64 total_io_count = 3;
+  double p50_latency_us = 4;    // 中位数延迟，微秒
+  double p99_latency_us = 5;    // P99 延迟，微秒
+  double avg_latency_us = 6;    // 平均延迟，微秒
+  double max_latency_us = 7;    // 最大延迟，微秒
+  map<string, int64> latency_buckets = 8;
+  // 延迟分布分桶，如 {"0-1ms": 120, "1-5ms": 30, "5-20ms": 8, "20-100ms": 3, ">100ms": 1}
+}

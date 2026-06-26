@@ -1,0 +1,29 @@
+# Binaries
+bin/
+*.o
+*.obj
+*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+*.egg-info/
+
+# Go
+vendor/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+ebpf/probes/*.o
+
+# Environment (contains API keys)
+.env

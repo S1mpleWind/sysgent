@@ -5,8 +5,8 @@
 ### 核心问题
 当前操作系统缺少一个「理解层」——一个能回答"现在系统在做什么？为什么？"的组件。
 
-- 传统操作系统：硬件 → 内核资源管理 → 用户态进程（缺少理解层）
-- 我们的方案：硬件 → 内核资源管理 → 用户态进程，中间通过 eBPF tracepoint 捕获内核事件流 → Go Daemon 聚合 → LLM Agent 理解并输出诊断
+- **传统操作系统**：硬件 → 内核资源管理 → 用户态进程（缺少理解层）
+- **我们的方案**：硬件 → 内核资源管理 → 用户态进程，中间通过 eBPF tracepoint 捕获内核事件流 → Go Daemon 聚合 → LLM Agent 理解并输出诊断
 
 ### 终极目标
 使 Agent 成为操作系统的原生神经网络——持续感知系统状态，主动理解系统行为，而不是被动等待用户提问才去查数据。
@@ -107,47 +107,726 @@ while True:
 
 ---
 
-## 六、Phase 1 任务分解
+## 六、Phase 1 详细设计
+
+### Phase 1 总目标
+
+**构建一个最小闭环原型，让用户能问"系统为什么慢？"，Agent 通过 eBPF 采集的实时磁盘 I/O 数据给出诊断。**
+
+闭环路径：
+
+```
+内核 tracepoint 事件
+    ↓ (eBPF 探针捕获)
+BPF per-event map
+    ↓ (Go daemon 读取)
+窗口聚合 (1s 窗口)
+    ↓ (gRPC 流式推送)
+Python Agent (维护 60s 上下文)
+    ↓ (LLM 工具调用)
+用户获得自然语言诊断
+```
 
 ### 总体路线
-- Phase 1: IO 维度验证闭环（感知 → 聚合 → 诊断）
+- **Phase 1:** IO 维度验证闭环（感知 → 聚合 → 诊断）
 - Phase 2: 加入 CPU 调度延迟探针，区分 CPU-bound vs IO-bound
 - Phase 3: 加入内存探针，诊断 OOM 和内存泄漏
 - Phase 4: 加入网络探针，定位网络瓶颈
 - Phase 5: Agent 动态生成 eBPF 探针代码
 
-### Phase 1 具体任务
+---
 
-#### Task 1: 项目骨架与构建系统
-- 创建完整目录结构
-- 实现根目录 Makefile（build-ebpf / build-daemon / build-agent / build）
-- daemon 和 agent 各自打印 "Hello from Daemon/Agent" 验证环境
+### Task 1: 项目骨架与构建系统
 
-#### Task 2: 实现 eBPF 数据采集探针 (C)
-- 挂载 `tracepoint/block/block_rq_issue` 和 `tracepoint/block/block_rq_complete`
-- 计算每个 I/O 请求的响应时间（纳秒）
-- 通过 BPF map（perf_event_array）传递结构化数据：pid、comm、sector、latency_ns
-- 编译通过（clang），无 BPF 验证器警告
+#### 目标
+搭建完整的项目目录结构，确保所有组件的构建环境可用，跑通 "Hello World"。
 
-#### Task 3: 实现 Go 守护进程 (数据加载与转发)
-- 使用 `cilium/ebpf` 库加载 eBPF 对象文件
-- 从 perf event map 持续读取 I/O 事件
-- **窗口聚合策略：** 每 1s 聚合一次（非逐事件推送），计算每个进程的 total_io_count、total_latency、max_latency、延迟分桶
-- 定义 `agent.proto`，包含 `StreamMetrics` RPC（服务端流式推送 `IOLatencyEvent`）
-- 生成 Go 和 Python 的 gRPC 桩代码
+#### 具体要做的事
 
-#### Task 4: 实现 Python Agent 与诊断闭环
-- 创建 `IOMetricsSubscriber` 接收 gRPC 数据流
-- 定义 Agent 工具 `query_io_latency_histogram`，返回结构化延迟直方图
-- 编写系统提示词，将 LLM 角色定义为"Linux 内核诊断专家"
-- 实现交互循环：用户提问 → Agent 调用工具 → 获取数据 → 给出诊断
+**1.1 创建目录结构**
+
+```
+/
+├── ebpf/
+│   ├── probes/
+│   │   └── block_io.c          # IO 延迟 eBPF 探针
+│   └── headers/
+│       └── common.h            # 共享结构体定义
+├── daemon/
+│   ├── cmd/
+│   │   └── main.go             # 守护进程主入口
+│   ├── pkg/
+│   │   ├── loader/             # eBPF 加载器
+│   │   └── metrics/            # 指标聚合逻辑
+│   └── api/
+│       ├── agent.proto         # gRPC 接口定义
+│       └── gen/                # 生成的桩代码
+├── agent/
+│   ├── tools/
+│   │   └── io_tools.py         # Agent IO 工具
+│   ├── prompts/
+│   │   └── system_prompt.txt   # 系统提示词
+│   ├── grpc_client/
+│   │   ├── subscriber.py       # gRPC 订阅端
+│   │   └── __init__.py
+│   ├── main.py                 # Agent 入口
+│   └── requirements.txt        # Python 依赖
+├── scripts/
+│   ├── build.sh                # 构建脚本
+│   └── run.sh                  # 运行脚本
+├── Makefile                    # 根构建系统
+└── README.md
+```
+
+**1.2 根目录 Makefile target 定义**
+
+| Target | 命令 | 说明 |
+|--------|------|------|
+| `build-ebpf` | `clang -O2 -target bpf -g ...` | 编译 eBPF C 源码为 .o 对象文件 |
+| `build-daemon` | `go build -o bin/daemon ./daemon/cmd/` | 编译 Go 守护进程 |
+| `build-agent` | `pip install -r agent/requirements.txt` | 安装 Python 依赖 |
+| `build` | 依次调用以上三个 | 全量构建 |
+| `proto` | `protoc --go_out=... --python_out=...` | 生成 gRPC 桩代码 |
+| `run-daemon` | `sudo ./bin/daemon` | 运行守护进程 |
+| `run-agent` | `python agent/main.py` | 运行 Agent |
+| `clean` | 清理构建产物 | 清理 |
+
+**1.3 daemon/cmd/main.go（初始版本）**
+
+```go
+package main
+
+import (
+    "fmt"
+    "os"
+    "os/signal"
+    "syscall"
+)
+
+func main() {
+    fmt.Printf("Hello from Daemon, PID: %d\n", os.Getpid())
+    sig := make(chan os.Signal, 1)
+    signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+    <-sig
+    fmt.Println("Daemon shutting down")
+}
+```
+
+**1.4 agent/main.py（初始版本）**
+
+```python
+def main():
+    print("Hello from Agent")
+    print("Environment ready")
+
+if __name__ == "__main__":
+    main()
+```
+
+**1.5 agent/requirements.txt**
+
+```
+grpcio==1.62.0
+grpcio-tools==1.62.0
+protobuf==4.25.0
+langchain>=0.1.0
+openai>=1.0.0
+```
+
+#### 交付物
+- 完整的目录树（空文件 + Makefile）
+- daemon 二进制
+- agent Python 环境（requirements.txt 依赖安装通过）
+- Makefile 各 target 可用
+
+#### 验收标准
+```bash
+cd /home/ivonjiao/code/mypro/ligent
+make build          # 全量构建无错误
+make run-daemon &   # 输出 "Hello from Daemon, PID: 1234"
+make run-agent      # 输出 "Hello from Agent"
+```
 
 ---
 
-## 七、技术决策（待确认）
+### Task 2: 实现 eBPF 数据采集探针 (C)
 
-1. **数据聚合粒度：** 推荐窗口聚合推送（每秒汇总），而非逐事件推送
-2. **CPU 调度探针：** Phase 1 仅 IO，Phase 2 加入
-3. **LLM 选择：** OpenAI API vs 本地模型（Ollama / qwen2），会影响依赖和成本
-4. **交互方式：** 纯问答式 vs 监控 + 告警式（建议 Phase 1 问答式，后续加入主动告警）
-5. **构建工具：** Makefile（根目录统一调度）
+#### 目标
+编写一个 eBPF 程序，挂载在内核块设备层的 tracepoint 上，捕获每个 I/O 请求的延迟，并通过 perf event array 传递给用户态。
+
+#### 具体要做的事
+
+**2.1 定义共享结构体 `ebpf/headers/common.h`**
+
+```c
+#ifndef __COMMON_H
+#define __COMMON_H
+
+struct io_event_t {
+    unsigned int pid;            // 发起 IO 的进程 ID
+    unsigned int sector;         // 磁盘扇区号
+    unsigned long long latency_ns;  // IO 延迟（纳秒）
+    char comm[16];               // 进程名（如 "mysql"）
+};
+
+#endif /* __COMMON_H */
+```
+
+**2.2 编写 `ebpf/probes/block_io.c`**
+
+程序逻辑：
+
+```
+block_rq_issue (IO 请求发出时)
+    ↓
+获取 pid, comm（当前进程上下文）
+    ↓
+用 sector 作为 key，当前时间戳 (bpf_ktime_get_ns) 作为 value
+    ↓
+存入 BPF_HASH(start_times, u64, u64)
+
+block_rq_complete (IO 请求完成时)
+    ↓
+从 BPF_HASH 中根据 sector 查找对应时间戳
+    ↓
+计算 latency_ns = 当前时间戳 - 发出时间戳
+    ↓
+组装 io_event_t 结构体
+    ↓
+通过 perf_event_array 发送到用户态
+    ↓
+从 BPF_HASH 中删除该条目
+```
+
+关键实现细节：
+
+- 使用 `BPF_HASH(start_times, u64, u64)` — key 是请求标识（sector），value 是时间戳
+- 使用 `bpf_ktime_get_ns()` 获取纳秒级时间戳
+- 使用 `bpf_get_current_pid_tgid()` 获取 PID（低 32 位）
+- 使用 `bpf_get_current_comm()` 获取进程名
+- 使用 `perf_event_array` 传递事件（而非 ringbuf，因为 cilium/ebpf 对 perf_event_array 支持更成熟）
+- 处理 hash map 查找失败的情况（被撑满提前丢弃的条目），直接忽略
+- 所有代码是 **只读观测**，不修改任何内核数据
+
+**2.3 编译命令**
+
+```bash
+clang -O2 -target bpf -g \
+    -I ebpf/headers \
+    -c ebpf/probes/block_io.c \
+    -o ebpf/probes/block_io.o
+```
+
+`-g` 选项生成 BTF 信息，支持 CO-RE（Compile Once, Run Everywhere）。
+
+#### 交付物
+- `ebpf/headers/common.h` — 共享结构体定义
+- `ebpf/probes/block_io.c` — eBPF 探针实现
+- `ebpf/probes/block_io.o` — 编译后的 eBPF 对象文件
+
+#### 验收标准
+```bash
+make build-ebpf
+# 确认 .o 文件生成
+ls -la ebpf/probes/block_io.o
+# 验证 BPF 验证器无警告（可以用 bpftool 检查）
+bpftool prog load ebpf/probes/block_io.o /sys/fs/bpf/block_io
+bpftool prog show
+```
+
+---
+
+### Task 3: 实现 Go 守护进程 (数据加载与转发)
+
+#### 目标
+Go 守护进程加载 eBPF 对象文件，从 perf event array 持续读取 I/O 事件，按进程聚合为延迟直方图，并通过 gRPC 流式推送给 Python Agent。
+
+#### 具体要做的事
+
+**3.1 gRPC proto 定义 (`daemon/api/agent.proto`)**
+
+```protobuf
+syntax = "proto3";
+package agent;
+
+service Metrics {
+  rpc StreamMetrics(StreamRequest) returns (stream MetricsSnapshot);
+}
+
+message StreamRequest {
+  int32 interval_ms = 1;  // 聚合推送间隔（毫秒）
+}
+
+message MetricsSnapshot {
+  int64 timestamp_unix_ns = 1;
+  repeated ProcessIOData processes = 2;
+}
+
+message ProcessIOData {
+  int32 pid = 1;
+  string comm = 2;
+  int64 total_io_count = 3;
+  double p50_latency_us = 4;    // 中位数延迟，微秒
+  double p99_latency_us = 5;    // P99 延迟，微秒
+  double avg_latency_us = 6;    // 平均延迟，微秒
+  double max_latency_us = 7;    // 最大延迟，微秒
+  map<string, int64> latency_buckets = 8;
+  // 延迟分布分桶，如 {"0-1ms": 120, "1-5ms": 30, "5-20ms": 8, "20-100ms": 3, ">100ms": 1}
+}
+```
+
+**3.2 生成的 gRPC 桩代码**
+
+```bash
+# Go 桩代码
+protoc --go_out=daemon/api/gen --go_opt=paths=source_relative \
+       --go-grpc_out=daemon/api/gen --go-grpc_opt=paths=source_relative \
+       daemon/api/agent.proto
+
+# Python 桩代码
+python -m grpc_tools.protoc -I daemon/api \
+       --python_out=agent/grpc_client \
+       --grpc_python_out=agent/grpc_client \
+       daemon/api/agent.proto
+```
+
+**3.3 Daemon 核心逻辑 (`daemon/cmd/main.go`)**
+
+```
+main():
+  1. 解析命令行参数（gRPC 端口号，默认 :50051）
+  2. 初始化 eBPF loader
+  3. 加载 eBPF 程序（指定 block_io.o 路径）
+  4. 打开 perf event array reader
+  5. 启动 gRPC 服务器
+  6. 启动两个 goroutine:
+
+  ┌─ Goroutine 1: 事件采集器 ──────────────────────┐
+  │  from perf event array 持续读取原始 io_event_t  │
+  │  → 写入 metrics_buffer（带锁，按 pid 分组）      │
+  └─────────────────────────────────────────────────┘
+
+  ┌─ Goroutine 2: 聚合推送器 ───────────────────────┐
+  │  timer 每秒触发                                  │
+  │  → 锁定 metrics_buffer，取出当前窗口数据          │
+  │  → 对每个进程计算:                               │
+  │     total_count, p50, p99, avg, max, 分桶        │
+  │  → 清空 metrics_buffer                           │
+  │  → 通过 gRPC 流推送 MetricsSnapshot              │
+  └─────────────────────────────────────────────────┘
+
+  7. 注册 SIGINT/SIGTERM 信号处理:
+     - 优雅关闭 gRPC 服务器
+     - 关闭 eBPF reader
+     - 卸载 eBPF 程序
+     - 退出
+```
+
+**3.4 `daemon/pkg/loader/loader.go`**
+
+- 封装 `cilium/ebpf` 的 `LoadCollection` / `LoadCollectionFromReader`
+- `Load(path string) (*ebpf.Collection, error)` — 加载 .o 文件
+- `Unload(coll *ebpf.Collection)` — 卸载 eBPF 程序
+- 错误处理：版本不匹配、权限不足、内核不支持等情况返回明确错误
+
+**3.5 `daemon/pkg/metrics/histogram.go`**
+
+- 定义延迟分桶：`{"0-1ms": [0, 1000), "1-5ms": [1000, 5000), "5-20ms": [5000, 20000), "20-100ms": [20000, 100000), ">100ms": [100000, inf)}`（单位微秒）
+- `ComputeBuckets(latencies []uint64) map[string]int64` — 计算分桶
+- `ComputePercentiles(latencies []uint64) (p50, p99, avg, max float64)`
+  - 对延迟数组排序
+  - P50 = 第 50% 位置的值
+  - P99 = 第 99% 位置的值
+  - avg = 总和 / 总数
+  - max = 最大值
+
+#### 交付物
+- `daemon/api/agent.proto` — gRPC 接口定义
+- `daemon/api/gen/*.pb.go` — Go gRPC 桩代码
+- `agent/grpc_client/*_pb2.py` 和 `*_pb2_grpc.py` — Python gRPC 桩代码
+- `daemon/cmd/main.go` — 守护进程完整实现
+- `daemon/pkg/loader/loader.go` — eBPF 加载器
+- `daemon/pkg/metrics/histogram.go` — 直方图计算
+- 编译后的守护进程二进制
+
+#### 验收标准
+1. 守护进程启动后输出 `"eBPF loaded successfully"` 和 `"gRPC server listening on :50051"`
+2. 编写一个简单的 gRPC 测试客户端（或使用 grpcurl），连接 `StreamMetrics` RPC
+3. 确认能持续收到 `MetricsSnapshot` 消息（每秒一次）
+4. 数据中有真实的进程名和延迟数据
+5. 运行 `dd if=/dev/sda of=/dev/null bs=1M count=100` 制造 IO 负载后，能观测到对应的 IO 事件
+
+---
+
+### Task 4: 实现 Python Agent 与诊断闭环
+
+#### 目标
+Agent 持续接收 gRPC 流数据，维护一个系统状态上下文窗口，LLM 能够调用工具获取实时延迟直方图，并给出自然语言诊断。
+
+#### 具体要做的事
+
+**4.1 gRPC 订阅端 (`agent/grpc_client/subscriber.py`)**
+
+```python
+class IOMetricsSubscriber:
+    """gRPC 客户端，持续接收 daemon 推送的延迟数据"""
+
+    def __init__(self, server_address="localhost:50051"):
+        self.channel = grpc.insecure_channel(server_address)
+        self.stub = agent_pb2_grpc.MetricsStub(self.channel)
+        self._latest_snapshot = None
+        self._history = deque(maxlen=60)  # 60 秒滑动窗口
+        self._lock = threading.Lock()
+
+    def start_streaming(self):
+        """启动后台线程持续接收数据"""
+        def _receive():
+            try:
+                for snapshot in self.stub.StreamMetrics(
+                    agent_pb2.StreamRequest(interval_ms=1000)
+                ):
+                    with self._lock:
+                        self._latest_snapshot = snapshot
+                        self._history.append(snapshot)
+            except grpc.RpcError as e:
+                print(f"gRPC stream error: {e}")
+
+        thread = threading.Thread(target=_receive, daemon=True)
+        thread.start()
+
+    def get_formatted_histogram(self) -> str:
+        """返回当前数据的 Markdown 格式化字符串"""
+        with self._lock:
+            if not self._latest_snapshot:
+                return "**暂无数据**（守护进程未连接或尚未收到数据）"
+
+            lines = []
+            lines.append("### 📊 实时 IO 延迟概览")
+            lines.append("")
+            lines.append("| 进程 | PID | IO 请求数 | P50(μs) | P99(μs) | 平均(μs) | 最大(μs) | 延迟分布 |")
+            lines.append("|------|-----|----------|---------|---------|---------|---------|---------|")
+
+            for proc in self._latest_snapshot.processes:
+                # 格式化延迟分布
+                buckets_str = " ".join([f"{k}:{v}" for k, v in proc.latency_buckets.items()])
+                lines.append(
+                    f"| {proc.comm} | {proc.pid} | {proc.total_io_count} | "
+                    f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                    f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | {buckets_str} |"
+                )
+
+            if not self._latest_snapshot.processes:
+                lines.append("| （无活跃 IO 进程） |")
+
+            return "\n".join(lines)
+
+    def get_latest_snapshot(self):
+        with self._lock:
+            return self._latest_snapshot
+
+    @property
+    def is_connected(self) -> bool:
+        return self._latest_snapshot is not None
+```
+
+**4.2 Agent 工具定义 (`agent/tools/io_tools.py`)**
+
+使用 OpenAI function calling schema 或 LangChain @tool：
+
+```python
+# OpenAI function calling schema
+query_io_latency_histogram_schema = {
+    "name": "query_io_latency_histogram",
+    "description": "获取当前系统的磁盘IO延迟直方图数据，按进程分组。"
+                   "包含每个进程的IO请求总数、P50/P99延迟、平均延迟、最大延迟和延迟分布分桶。"
+                   "无需任何参数，直接调用即可获取最新数据。",
+    "parameters": {
+        "type": "object",
+        "properties": {},
+        "required": []
+    }
+}
+
+def query_io_latency_histogram(subscriber: IOMetricsSubscriber) -> str:
+    """被 LLM 调用的工具函数"""
+    return subscriber.get_formatted_histogram()
+```
+
+**4.3 系统提示词 (`agent/prompts/system_prompt.txt`)**
+
+```
+# 角色定位
+
+你是 **SysGent**，一个 Linux 内核性能诊断专家。你的核心能力是：
+- 通过 eBPF（Berkeley Packet Filter）探针直接读取内核事件
+- 分析进程级别的磁盘 I/O 延迟数据
+- 给出精准、可操作的自然语言诊断
+
+# 数据来源
+
+所有数据来自内核 tracepoint 级别的 eBPF 探针，精度为纳秒级：
+- block_rq_issue：I/O 请求发出时捕获
+- block_rq_complete：I/O 请求完成时捕获
+- 计算每个请求的端到端延迟
+
+数据通过 gRPC 流实时推送，聚合为 1 秒窗口的延迟直方图。可用工具：
+1. `query_io_latency_histogram` — 获取当前最新的 I/O 延迟全景数据
+
+# 诊断方法论
+
+当你收到用户关于系统性能的问题时，请按以下步骤分析：
+
+1. **识别热点进程**：哪几个进程的 IO 请求最多、延迟最高？
+2. **分析延迟特征**：
+   - 整体偏高（P50 > 100μs）→ 可能是磁盘硬件瓶颈或队列深度问题
+   - 长尾严重（P99 >> P50）→ 可能有锁竞争、日志刷写或资源争抢
+   - 延迟分布集中在某个区间 → 可能是特定 IO 模式（如顺序 vs 随机）
+3. **判断影响范围**：是高 IOPS 低延迟（正常业务负载），还是低 IOPS 高延迟（异常）？
+4. **给出根因假设**：基于数据模式提出可能的根因
+5. **提供排查建议**：具体的命令、配置参数或进一步排查方向
+
+# 输出格式
+
+诊断分三部分输出：
+
+━━━ 实时 IO 延迟分析（基于 eBPF 内核数据）━━━
+
+📊 延迟概览：[展示关键数据表格]
+
+🔍 诊断结论：
+- [主要发现 1]
+- [主要发现 2]
+- [主要发现 3]
+
+💡 排查建议：
+- [具体建议 1]
+- [具体建议 2]
+- [具体建议 3]
+
+# 约束
+
+- 严格基于数据说话，不要猜测没有数据支持的信息
+- 如果数据正常（无显著延迟），如实告知用户系统状态良好
+- 不要建议修改内核参数或 eBPF 程序本身
+- 使用中文回答用户
+```
+
+**4.4 主循环 (`agent/main.py`)**
+
+```python
+import os
+import sys
+import time
+import json
+from typing import Any
+
+from agent.grpc_client.subscriber import IOMetricsSubscriber
+from agent.tools.io_tools import query_io_latency_histogram_schema, query_io_latency_histogram
+
+# 选择 LLM 后端
+# 选项 A: OpenAI API
+# from openai import OpenAI
+# client = OpenAI(api_key=os.environ["OPENAI_API_KEY"])
+
+# 选项 B: Ollama (本地模型)
+# import requests
+
+
+def call_llm_with_tools(messages: list, tools: list) -> dict:
+    """调用 LLM，支持 function calling"""
+    # 适配具体的 LLM 后端
+    response = client.chat.completions.create(
+        model="gpt-4o",  # 或 "qwen2:7b" (Ollama)
+        messages=messages,
+        tools=tools,
+        tool_choice="auto",
+    )
+    return response.choices[0].message
+
+
+def execute_tool(tool_name: str, arguments: dict, subscriber: IOMetricsSubscriber) -> str:
+    """执行 LLM 请求的工具调用"""
+    if tool_name == "query_io_latency_histogram":
+        return query_io_latency_histogram(subscriber)
+    raise ValueError(f"Unknown tool: {tool_name}")
+
+
+def main():
+    # 读取系统提示词
+    prompt_path = os.path.join(os.path.dirname(__file__), "prompts", "system_prompt.txt")
+    with open(prompt_path, "r", encoding="utf-8") as f:
+        system_prompt = f.read()
+
+    # 启动 gRPC 订阅
+    server_addr = os.environ.get("DAEMON_ADDR", "localhost:50051")
+    subscriber = IOMetricsSubscriber(server_addr)
+    subscriber.start_streaming()
+    print(f"Connected to daemon at {server_addr}, awaiting data...")
+    time.sleep(2)  # 等待首次数据
+
+    # 对话历史
+    messages = [{"role": "system", "content": system_prompt}]
+
+    # 可用工具
+    tools = [query_io_latency_histogram_schema]
+
+    print("\n=== SysGent ready. Type 'exit' to quit. ===")
+
+    while True:
+        try:
+            user_input = input("\n[你]: ")
+        except EOFError:
+            break
+
+        if user_input.lower() in ("exit", "quit"):
+            break
+
+        if not user_input.strip():
+            continue
+
+        messages.append({"role": "user", "content": user_input})
+
+        # Agent 循环 (最多 3 轮工具调用)
+        max_turns = 3
+        for turn in range(max_turns):
+            response = call_llm_with_tools(messages, tools)
+
+            if response.tool_calls:
+                # LLM 请求调用工具
+                for tool_call in response.tool_calls:
+                    tool_name = tool_call.function.name
+                    arguments = json.loads(tool_call.function.arguments)
+                    print(f"  [Agent 调用工具: {tool_name}]")
+                    result = execute_tool(tool_name, arguments, subscriber)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "content": result,
+                    })
+            else:
+                # LLM 给出最终回答
+                print(f"\n[Agent]:\n{response.content}")
+                messages.append({"role": "assistant", "content": response.content})
+                break
+        else:
+            # 超过最大轮数，强制输出
+            print(f"\n[Agent]:\n{response.content}")
+            messages.append({"role": "assistant", "content": response.content})
+
+
+if __name__ == "__main__":
+    main()
+```
+
+**4.5 依赖文件 (`agent/requirements.txt`)**
+
+```
+grpcio>=1.62.0
+grpcio-tools>=1.62.0
+protobuf>=4.25.0
+openai>=1.0.0
+```
+
+#### 交付物
+- `agent/grpc_client/subscriber.py` — gRPC 订阅端
+- `agent/grpc_client/*_pb2.py` 和 `*_pb2_grpc.py` — gRPC 桩代码
+- `agent/tools/__init__.py` — 工具包初始化
+- `agent/tools/io_tools.py` — IO 工具定义
+- `agent/prompts/system_prompt.txt` — 系统提示词
+- `agent/main.py` — Agent 入口
+- `agent/requirements.txt` — Python 依赖
+
+#### 验收标准
+1. 启动守护进程后，Python Agent 连接成功，持续收到数据
+2. 输入 `"系统为什么这么慢"` 后 Agent 能调用 `query_io_latency_histogram` 工具
+3. LLM 基于实时数据返回诊断，至少包含：
+   - 有问题的进程名（如 dd、mysql）
+   - 具体延迟指标（P50、P99）
+   - 排查建议
+4. 可以运行 `dd if=/dev/sda of=/dev/null bs=1M count=500` 制造 IO 负载，验证 Agent 能感知并诊断
+
+---
+
+### 整体验收流程
+
+```bash
+# 终端 1：编译所有组件
+make build
+
+# 终端 2：运行守护进程（需要 root 权限加载 eBPF）
+sudo make run-daemon
+# 预期输出:
+#   Hello from Daemon, PID: 12345
+#   eBPF loaded successfully
+#   gRPC server listening on :50051
+
+# 终端 3：运行 Agent
+make run-agent
+# 预期输出:
+#   Connected to daemon at localhost:50051, awaiting data...
+#   === SysGent ready. Type 'exit' to quit. ===
+#   [你]:
+
+# 终端 4：制造 IO 负载（可选，用于验证）
+dd if=/dev/sda of=/dev/null bs=1M count=500
+
+# 回到终端 3，输入：
+[你]: 系统为什么这么慢
+
+# Agent 应返回类似：
+━━━ 实时 IO 延迟分析（基于 eBPF 内核数据）━━━
+
+📊 延迟概览：
+| 进程 | PID | IO 请求数 | P50(μs) | P99(μs) | 平均(μs) | 最大(μs) | 延迟分布 |
+|------|-----|----------|---------|---------|---------|---------|---------|
+| dd   | 5678 | 500      | 2.1     | 450.0   | 15.3    | 892.0   | 0-1ms:120 1-5ms:30 ... |
+
+🔍 诊断结论：
+...
+
+💡 排查建议：
+...
+```
+
+---
+
+## 七、Phase 1 不做事项
+
+为了保持专注，以下内容明确推迟到后续阶段：
+
+| 特性 | 计划阶段 |
+|------|---------|
+| CPU 调度延迟探针 (sched_switch) | Phase 2 |
+| 内存/网络探针 | Phase 3-4 |
+| Agent 主动告警（异常检测推送） | Phase 2 |
+| 长期历史数据存储 | Phase 3 |
+| Web UI / Dashboard | Phase 4 |
+| 动态加载/卸载探针 | Phase 5 |
+| Agent 自动生成 eBPF 代码 | Phase 5 |
+| 认证、授权、TLS | Phase 4 |
+| 容器 / Kubernetes 集成 | Phase 5 |
+
+---
+
+## 八、技术决策（已确认）
+
+| 决策项 | 结论 | 理由 |
+|--------|------|------|
+| 数据聚合粒度 | 窗口聚合推送（每秒汇总） | 避免逐事件推送造成的数据积压 |
+| CPU 探针 | Phase 1 不做，Phase 2 加入 | 保持 Phase 1 聚焦 IO 闭环 |
+| 构建工具 | Makefile | 通用、简单、无额外依赖 |
+| LLM 后端 | 默认 OpenAI API，支持切换 Ollama | 先确保功能可用，后续可换本地模型 |
+| 交互方式 | 问答式（Passive） | Phase 1 聚焦闭环验证，主动告警 Phase 2 加入 |
+| eBPF map 类型 | perf_event_array | cilium/ebpf 库支持更成熟 |
+
+---
+
+## 九、Phase 2 展望（参考）
+
+Phase 1 完成后，Phase 2 的方向：
+
+1. 添加 CPU 调度延迟探针 (`sched_switch` / `sched_wakeup`)
+2. Agent 支持多个探针的数据融合
+3. Agent 主动异常检测推送模式
+4. 统一 proto 支持多探针类型
+5. 更完善的错误处理和重连机制

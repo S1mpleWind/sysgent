@@ -1,0 +1,93 @@
+SHELL := /bin/bash
+
+# ─── Paths ──────────────────────────────────────────────────────────────────
+EBPF_SRC := ebpf/probes/block_io.c
+EBPF_OBJ := ebpf/probes/block_io.o
+EBPF_HEADERS := ebpf/headers
+
+DAEMON_SRC := daemon/cmd/main.go
+DAEMON_BIN := bin/daemon
+
+AGENT_DIR := agent
+AGENT_REQ := agent/requirements.txt
+
+PROTO_SRC := daemon/api/agent.proto
+PROTO_GO_DIR := daemon/api/gen
+PROTO_PY_DIR := agent/grpc_client
+
+# ─── Tools ───────────────────────────────────────────────────────────────────
+CLANG   ?= clang
+GO      ?= go
+PYTHON  ?= python3
+UV      ?= uv
+PROTOC  ?= protoc
+# protoc-gen-go and protoc-gen-go-grpc must be in PATH (typically ~/go/bin)
+export PATH := $(HOME)/go/bin:$(PATH)
+
+.PHONY: all build build-ebpf build-daemon build-agent proto run-daemon run-agent clean
+
+all: build
+
+# ─── Build All ───────────────────────────────────────────────────────────────
+build: build-ebpf build-daemon build-agent
+	@echo "=== All components built successfully ==="
+
+# ─── Build eBPF ──────────────────────────────────────────────────────────────
+build-ebpf: $(EBPF_OBJ)
+
+$(EBPF_OBJ): $(EBPF_SRC) $(EBPF_HEADERS)/common.h
+	@mkdir -p $(dir $@)
+	$(CLANG) -O2 -target bpf -g \
+		-I $(EBPF_HEADERS) \
+		-I /usr/include/x86_64-linux-gnu \
+		-c $(EBPF_SRC) \
+		-o $@
+	@echo "eBPF object built: $@"
+
+# ─── Build Daemon (Go) ──────────────────────────────────────────────────────
+build-daemon: $(DAEMON_BIN)
+
+$(DAEMON_BIN): $(DAEMON_SRC)
+	@mkdir -p $(dir $@)
+	$(GO) build -o $@ ./daemon/cmd/
+	@echo "Daemon binary built: $@"
+
+# ─── Build Agent (Python deps) ──────────────────────────────────────────────
+build-agent: $(AGENT_REQ)
+	$(UV) pip install -r $(AGENT_REQ)
+	@echo "Agent dependencies installed"
+
+# ─── gRPC code generation ───────────────────────────────────────────────────
+proto: $(PROTO_SRC) scripts/fix_proto_imports.py
+	@mkdir -p $(PROTO_GO_DIR) $(PROTO_PY_DIR)
+	# Go gRPC stubs
+	$(PROTOC) --go_out=$(PROTO_GO_DIR) --go_opt=paths=source_relative \
+		--go-grpc_out=$(PROTO_GO_DIR) --go-grpc_opt=paths=source_relative \
+		--proto_path=daemon/api \
+		$(PROTO_SRC)
+	# Fix the generated Go path (move from daemon/daemon/api/gen to daemon/api/gen)
+	@if [ -d "$(PROTO_GO_DIR)/daemon/api/gen" ]; then \
+		mv $(PROTO_GO_DIR)/daemon/api/gen/*.go $(PROTO_GO_DIR)/ 2>/dev/null; \
+		rm -rf $(PROTO_GO_DIR)/daemon; \
+	fi
+	# Python gRPC stubs (using uv's venv python)
+	$(UV) run python -m grpc_tools.protoc -I daemon/api \
+		--python_out=$(PROTO_PY_DIR) \
+		--grpc_python_out=$(PROTO_PY_DIR) \
+		daemon/api/agent.proto
+	# Fix Python imports (make them absolute)
+	$(UV) run python scripts/fix_proto_imports.py $(PROTO_PY_DIR)
+	@echo "gRPC stubs generated"
+
+# ─── Run ─────────────────────────────────────────────────────────────────────
+run-daemon: $(DAEMON_BIN)
+	sudo ./$(DAEMON_BIN)
+
+run-agent:
+	$(UV) run python -m agent.main
+
+# ─── Clean ───────────────────────────────────────────────────────────────────
+clean:
+	rm -f $(EBPF_OBJ) $(DAEMON_BIN)
+	rm -rf bin/
+	@echo "Cleaned build artifacts"
