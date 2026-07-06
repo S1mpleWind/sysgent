@@ -157,6 +157,11 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 		pe.latencies = append(pe.latencies, latUs)
 	}
 
+	// No valid events parsed — return nil so the daemon omits this dimension.
+	if len(procMap) == 0 {
+		return nil
+	}
+
 	// ── Compute stats per process ─────────────────────────────────────────
 	data := &pb.DiskIOData{}
 	for pid, pe := range procMap {

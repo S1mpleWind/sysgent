@@ -79,6 +79,13 @@ class IOMetricsSubscriber:
                 return "**暂无数据**（守护进程未连接或尚未收到数据）"
 
             snapshot = self._latest_snapshot
+
+            # Extract IO data from the optional DiskIOData wrapper.
+            # When no IO probe is active, HasField('disk_io') is False.
+            if not snapshot.HasField('disk_io'):
+                return "**暂无数据**（守护进程已连接，但无磁盘 IO 数据）"
+
+            io_data = snapshot.disk_io
             lines = []
             lines.append("### 📊 实时 IO 延迟概览")
             lines.append("")
@@ -91,10 +98,10 @@ class IOMetricsSubscriber:
                 "---------|---------|---------|"
             )
 
-            if not snapshot.processes:
+            if not io_data.processes:
                 lines.append("| （无活跃 IO 进程） |")
             else:
-                for proc in snapshot.processes:
+                for proc in io_data.processes:
                     buckets_str = " ".join(
                         [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
                     )
