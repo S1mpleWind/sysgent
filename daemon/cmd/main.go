@@ -20,10 +20,11 @@ import (
 	"github.com/S1mpleWind/sysgent/daemon/pkg/metrics"
 )
 
-// ioEvent matches the C struct io_event_t in ebpf/headers/common.h
+// ioEvent matches the packed C struct io_event_t in ebpf/headers/common.h.
+// Raw-buffer layout (36 bytes): PID(4) + Sector(8) + LatencyNs(8) + Comm(16).
 type ioEvent struct {
 	PID       uint32
-	Sector    uint32
+	Sector    uint64
 	LatencyNs uint64
 	Comm      [16]byte
 }
@@ -166,15 +167,15 @@ func main() {
 				continue
 			}
 
-			if len(record.RawSample) < 24 {
+			if len(record.RawSample) < 36 {
 				continue
 			}
 
 			var event ioEvent
 			event.PID = binary.LittleEndian.Uint32(record.RawSample[0:4])
-			event.Sector = binary.LittleEndian.Uint32(record.RawSample[4:8])
-			event.LatencyNs = binary.LittleEndian.Uint64(record.RawSample[8:16])
-			copy(event.Comm[:], record.RawSample[16:32])
+			event.Sector = binary.LittleEndian.Uint64(record.RawSample[4:12])
+			event.LatencyNs = binary.LittleEndian.Uint64(record.RawSample[12:20])
+			copy(event.Comm[:], record.RawSample[20:36])
 
 			mu.Lock()
 			rawEvents = append(rawEvents, event)
