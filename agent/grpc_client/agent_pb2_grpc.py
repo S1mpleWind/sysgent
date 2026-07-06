@@ -26,7 +26,9 @@ if _version_not_supported:
 
 
 class MetricsStub:
-    """Missing associated documentation comment in .proto file."""
+    """── Service ──────────────────────────────────────────────────────────────────
+
+    """
 
     def __init__(self, channel):
         """Constructor.
@@ -42,10 +44,13 @@ class MetricsStub:
 
 
 class MetricsServicer:
-    """Missing associated documentation comment in .proto file."""
+    """── Service ──────────────────────────────────────────────────────────────────
+
+    """
 
     def StreamMetrics(self, request, context):
-        """服务端流式推送指标快照
+        """服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
+        未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -68,7 +73,9 @@ def add_MetricsServicer_to_server(servicer, server):
 
  # This class is part of an EXPERIMENTAL API.
 class Metrics:
-    """Missing associated documentation comment in .proto file."""
+    """── Service ──────────────────────────────────────────────────────────────────
+
+    """
 
     @staticmethod
     def StreamMetrics(request,

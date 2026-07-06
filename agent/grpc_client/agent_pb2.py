@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0b\x61gent.proto\x12\x05\x61gent\"$\n\rStreamRequest\x12\x13\n\x0binterval_ms\x18\x01 \x01(\x05\"U\n\x0fMetricsSnapshot\x12\x19\n\x11timestamp_unix_ns\x18\x01 \x01(\x03\x12\'\n\tprocesses\x18\x02 \x03(\x0b\x32\x14.agent.ProcessIOData\"\x9c\x02\n\rProcessIOData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_io_count\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x41\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32(.agent.ProcessIOData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\x32J\n\x07Metrics\x12?\n\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x16.agent.MetricsSnapshot0\x01\x42.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0b\x61gent.proto\x12\x05\x61gent\"$\n\rStreamRequest\x12\x13\n\x0binterval_ms\x18\x01 \x01(\x05\"P\n\x0fMetricsSnapshot\x12\x19\n\x11timestamp_unix_ns\x18\x01 \x01(\x03\x12\"\n\x07\x64isk_io\x18\n \x01(\x0b\x32\x11.agent.DiskIOData\"5\n\nDiskIOData\x12\'\n\tprocesses\x18\x01 \x03(\x0b\x32\x14.agent.ProcessIOData\"\x9c\x02\n\rProcessIOData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_io_count\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x41\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32(.agent.ProcessIOData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\x32J\n\x07Metrics\x12?\n\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x16.agent.MetricsSnapshot0\x01\x42.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -37,11 +37,13 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_STREAMREQUEST']._serialized_start=22
   _globals['_STREAMREQUEST']._serialized_end=58
   _globals['_METRICSSNAPSHOT']._serialized_start=60
-  _globals['_METRICSSNAPSHOT']._serialized_end=145
-  _globals['_PROCESSIODATA']._serialized_start=148
-  _globals['_PROCESSIODATA']._serialized_end=432
-  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_start=379
-  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_end=432
-  _globals['_METRICS']._serialized_start=434
-  _globals['_METRICS']._serialized_end=508
+  _globals['_METRICSSNAPSHOT']._serialized_end=140
+  _globals['_DISKIODATA']._serialized_start=142
+  _globals['_DISKIODATA']._serialized_end=195
+  _globals['_PROCESSIODATA']._serialized_start=198
+  _globals['_PROCESSIODATA']._serialized_end=482
+  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_start=429
+  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_end=482
+  _globals['_METRICS']._serialized_start=484
+  _globals['_METRICS']._serialized_end=558
 # @@protoc_insertion_point(module_scope)

@@ -26,7 +26,8 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type MetricsClient interface {
-	// 服务端流式推送指标快照
+	// 服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
+	// 未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
 	StreamMetrics(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[MetricsSnapshot], error)
 }
 
@@ -61,7 +62,8 @@ type Metrics_StreamMetricsClient = grpc.ServerStreamingClient[MetricsSnapshot]
 // All implementations must embed UnimplementedMetricsServer
 // for forward compatibility.
 type MetricsServer interface {
-	// 服务端流式推送指标快照
+	// 服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
+	// 未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
 	StreamMetrics(*StreamRequest, grpc.ServerStreamingServer[MetricsSnapshot]) error
 	mustEmbedUnimplementedMetricsServer()
 }
