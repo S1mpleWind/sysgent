@@ -1,7 +1,22 @@
+// SysGent daemon — the aggregation and streaming layer.
+//
+// This is the single entry point for the eBPF-based system diagnostic agent.
+// It orchestrates one or more Probe instances:
+//  1. Load each probe's eBPF object into the kernel.
+//  2. Create a perf ring-buffer reader for each.
+//  3. Run per-probe goroutines that continuously read raw events.
+//  4. Every aggregationTick, swap each probe's event buffer, call
+//     Aggregate(), and assemble a MetricsSnapshot containing all probe
+//     dimensions.
+//  5. The gRPC StreamMetrics RPC sends the latest snapshot to connected
+//     clients at their requested interval.
+//
+// Adding a new probe dimension (CPU, memory, …) is a matter of writing a
+// package that satisfies probe.Probe and adding one line to the runners
+// slice in main().
 package main
 
 import (
-	"encoding/binary"
 	"log"
 	"net"
 	"os"
@@ -11,39 +26,97 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/perf"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
-	"github.com/S1mpleWind/sysgent/daemon/pkg/loader"
-	"github.com/S1mpleWind/sysgent/daemon/pkg/metrics"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/probe"
 )
 
-// ioEvent matches the packed C struct io_event_t in ebpf/headers/common.h.
-// Raw-buffer layout (36 bytes): PID(4) + Sector(8) + LatencyNs(8) + Comm(16).
-type ioEvent struct {
-	PID       uint32
-	Sector    uint64
-	LatencyNs uint64
-	Comm      [16]byte
-}
+// ── Constants ─────────────────────────────────────────────────────────────────
 
 const (
-	defaultGRPCPort    = ":50051"
-	defaultEBPFObjPath = "ebpf/probes/block_io.o"
-	aggregateInterval  = 1 * time.Second
+	defaultGRPCPort   = ":50051"
+	aggregationTick   = 1 * time.Second
+	perfBufferSize    = 4096 * 4096 // 16 MiB per CPU
+	shutdownTimeout   = 5 * time.Second
 )
+
+// ── probeRunner ties a Probe interface to its runtime state ───────────────────
+
+// probeRunner manages the lifetime of a single eBPF probe: the loaded
+// collection, perf reader, and the shared event buffer.
+type probeRunner struct {
+	Probe  probe.Probe
+	Coll   *ebpf.Collection
+	Reader *perf.Reader
+
+	mu     sync.Mutex
+	buffer []interface{} // accumulated parsed events since last tick
+}
+
+// runReader is the event-loop goroutine for one probe. It reads raw samples
+// from the perf ring buffer, parses them via Probe.Parse, and appends them
+// to the shared buffer.
+func runReader(r *probeRunner, shutdown *atomic.Bool) {
+	for !shutdown.Load() {
+		record, err := r.Reader.Read()
+		if err != nil {
+			if shutdown.Load() {
+				return
+			}
+			log.Printf("[%s] perf read error: %v", r.Probe.Name(), err)
+			continue
+		}
+
+		if record.LostSamples > 0 {
+			log.Printf("[%s] lost %d perf samples", r.Probe.Name(), record.LostSamples)
+			continue
+		}
+
+		if len(record.RawSample) < r.Probe.EventSize() {
+			continue
+		}
+
+		event, err := r.Probe.Parse(record.RawSample)
+		if err != nil {
+			log.Printf("[%s] parse error: %v", r.Probe.Name(), err)
+			continue
+		}
+
+		r.mu.Lock()
+		r.buffer = append(r.buffer, event)
+		r.mu.Unlock()
+	}
+}
+
+// ── gRPC metrics server ──────────────────────────────────────────────────────
 
 type metricsServer struct {
 	pb.UnimplementedMetricsServer
-	mu           sync.RWMutex
-	latestStats  []*metrics.IOLatencyStats
-	timestampNs  int64
+
+	mu       sync.RWMutex
+	snapshot *pb.MetricsSnapshot // latest fully aggregated snapshot
 }
 
+// SetSnapshot atomically replaces the latest snapshot.
+func (s *metricsServer) SetSnapshot(snap *pb.MetricsSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.snapshot = snap
+}
+
+// StreamMetrics implements the server-streaming RPC. It sends the latest
+// aggregated snapshot at the interval requested by the client.
 func (s *metricsServer) StreamMetrics(req *pb.StreamRequest, stream pb.Metrics_StreamMetricsServer) error {
-	log.Printf("gRPC client connected, interval=%dms", req.IntervalMs)
+	interval := time.Duration(req.IntervalMs) * time.Millisecond
+	if interval <= 0 {
+		interval = aggregationTick
+	}
+	log.Printf("gRPC client connected, interval=%v", interval)
 
 	for {
 		select {
@@ -52,90 +125,83 @@ func (s *metricsServer) StreamMetrics(req *pb.StreamRequest, stream pb.Metrics_S
 			return nil
 		default:
 			s.mu.RLock()
-			stats := s.latestStats
-			ts := s.timestampNs
+			snap := s.snapshot
 			s.mu.RUnlock()
 
-			if stats == nil || len(stats) == 0 {
-				// Send empty snapshot
+			if snap == nil {
+				// Send an empty heartbeat when no data is ready yet.
 				_ = stream.Send(&pb.MetricsSnapshot{
 					TimestampUnixNs: time.Now().UnixNano(),
 				})
 			} else {
-				snapshot := &pb.MetricsSnapshot{
-					TimestampUnixNs: ts,
-				}
-				for _, stat := range stats {
-					pbProc := &pb.ProcessIOData{
-						Pid:           stat.PID,
-						Comm:          stat.Comm,
-						TotalIoCount:  stat.TotalIOCount,
-						P50LatencyUs:  stat.P50LatencyUs,
-						P99LatencyUs:  stat.P99LatencyUs,
-						AvgLatencyUs:  stat.AvgLatencyUs,
-						MaxLatencyUs:  stat.MaxLatencyUs,
-						LatencyBuckets: stat.LatencyBucket,
-					}
-					snapshot.Processes = append(snapshot.Processes, pbProc)
-				}
-				if err := stream.Send(snapshot); err != nil {
+				if err := stream.Send(snap); err != nil {
 					log.Printf("gRPC send error: %v", err)
 					return err
 				}
 			}
 
-			// Wait for the requested interval before sending the next snapshot
-			interval := time.Duration(req.IntervalMs) * time.Millisecond
-			if interval <= 0 {
-				interval = aggregateInterval
-			}
 			time.Sleep(interval)
 		}
 	}
 }
 
+// ── Main ──────────────────────────────────────────────────────────────────────
+
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	log.Printf("Hello from Daemon, PID: %d", os.Getpid())
 
-	// Parse arguments
-	grpcPort := defaultGRPCPort
-	ebpfObjPath := defaultEBPFObjPath
+	// ── Register probes ───────────────────────────────────────────────────
+	// To add a new probe dimension, create its package and append here.
+	runners := []*probeRunner{
+		{Probe: diskio.NewProbe()},
+		// Phase 2: {Probe: cpusched.NewProbe()},
+	}
+
+	// ── Load each probe's eBPF object ─────────────────────────────────────
+	for _, r := range runners {
+		objPath := r.Probe.ObjectPath()
+		log.Printf("[%s] loading eBPF from %s ...", r.Probe.Name(), objPath)
+
+		coll, err := r.Probe.Load(objPath)
+		if err != nil {
+			log.Fatalf("[%s] load failed: %v", r.Probe.Name(), err)
+		}
+		r.Coll = coll
+
+		// Look up the perf event array map by the name the probe declared.
+		eventsMap := coll.Maps[r.Probe.EventsMapName()]
+		if eventsMap == nil {
+			log.Fatalf("[%s] map %q not found in eBPF object",
+				r.Probe.Name(), r.Probe.EventsMapName())
+		}
+
+		reader, err := r.Probe.NewReader(eventsMap, perfBufferSize)
+		if err != nil {
+			log.Fatalf("[%s] failed to create perf reader: %v", r.Probe.Name(), err)
+		}
+		r.Reader = reader
+
+		log.Printf("[%s] eBPF loaded successfully", r.Probe.Name())
+	}
+	defer func() {
+		for _, r := range runners {
+			if r.Reader != nil {
+				r.Reader.Close()
+			}
+			r.Probe.Unload(r.Coll)
+		}
+	}()
+
+	// ── Start gRPC server ────────────────────────────────────────────────
+	grpcAddr := defaultGRPCPort
 	if len(os.Args) > 1 {
-		grpcPort = ":" + os.Args[1]
-	}
-	if len(os.Args) > 2 {
-		ebpfObjPath = os.Args[2]
+		grpcAddr = ":" + os.Args[1]
 	}
 
-	// ── Load eBPF ──────────────────────────────────────────────────────
-	log.Printf("Loading eBPF program from %s ...", ebpfObjPath)
-	result, err := loader.Load(ebpfObjPath)
+	lis, err := net.Listen("tcp", grpcAddr)
 	if err != nil {
-		log.Fatalf("Failed to load eBPF: %v", err)
-	}
-	defer loader.Unload(result)
-	log.Println("eBPF loaded successfully")
-
-	// ── Open perf reader ───────────────────────────────────────────────
-	reader, err := perf.NewReader(result.Events, 4096*os.Getpagesize())
-	if err != nil {
-		log.Fatalf("Failed to create perf reader: %v", err)
-	}
-	defer reader.Close()
-
-	// ── Aggregation state ──────────────────────────────────────────────
-	var (
-		// mu guards rawEvents and procBuckets
-		mu           sync.Mutex
-		rawEvents    []ioEvent
-		shutdown     atomic.Bool
-	)
-
-	// ── Start gRPC server ──────────────────────────────────────────────
-	lis, err := net.Listen("tcp", grpcPort)
-	if err != nil {
-		log.Fatalf("Failed to listen on %s: %v", grpcPort, err)
+		log.Fatalf("failed to listen on %s: %v", grpcAddr, err)
 	}
 
 	srv := &metricsServer{}
@@ -144,47 +210,20 @@ func main() {
 	reflection.Register(grpcServer)
 
 	go func() {
-		log.Printf("gRPC server listening on %s", grpcPort)
+		log.Printf("gRPC server listening on %s", grpcAddr)
 		if err := grpcServer.Serve(lis); err != nil {
 			log.Fatalf("gRPC server error: %v", err)
 		}
 	}()
 
-	// ── Start perf event reader goroutine ──────────────────────────────
-	go func() {
-		for !shutdown.Load() {
-			record, err := reader.Read()
-			if err != nil {
-				if shutdown.Load() {
-					return
-				}
-				log.Printf("Perf read error: %v", err)
-				continue
-			}
+	// ── Start perf event reader goroutines ────────────────────────────────
+	var shutdown atomic.Bool
+	for _, r := range runners {
+		go runReader(r, &shutdown)
+	}
 
-			if record.LostSamples > 0 {
-				log.Printf("Lost %d perf samples", record.LostSamples)
-				continue
-			}
-
-			if len(record.RawSample) < 36 {
-				continue
-			}
-
-			var event ioEvent
-			event.PID = binary.LittleEndian.Uint32(record.RawSample[0:4])
-			event.Sector = binary.LittleEndian.Uint64(record.RawSample[4:12])
-			event.LatencyNs = binary.LittleEndian.Uint64(record.RawSample[12:20])
-			copy(event.Comm[:], record.RawSample[20:36])
-
-			mu.Lock()
-			rawEvents = append(rawEvents, event)
-			mu.Unlock()
-		}
-	}()
-
-	// ── Start aggregation ticker ───────────────────────────────────────
-	ticker := time.NewTicker(aggregateInterval)
+	// ── Aggregation ticker ───────────────────────────────────────────────
+	ticker := time.NewTicker(aggregationTick)
 	defer ticker.Stop()
 
 	go func() {
@@ -193,79 +232,61 @@ func main() {
 				return
 			}
 
-			// Swap out the raw events slice
-			mu.Lock()
-			events := rawEvents
-			rawEvents = nil
-			mu.Unlock()
-
-			if len(events) == 0 {
-				srv.mu.Lock()
-				srv.latestStats = nil
-				srv.timestampNs = time.Now().UnixNano()
-				srv.mu.Unlock()
-				continue
+			snap := &pb.MetricsSnapshot{
+				TimestampUnixNs: time.Now().UnixNano(),
 			}
 
-			// Group by PID
-			type procEvents struct {
-				comm     string
-				latencyUs []float64
-			}
-			procMap := make(map[uint32]*procEvents)
+			for _, r := range runners {
+				// Swap out the accumulated buffer.
+				r.mu.Lock()
+				events := r.buffer
+				r.buffer = nil
+				r.mu.Unlock()
 
-			for _, e := range events {
-				latUs := float64(e.LatencyNs) / 1000.0 // ns → μs
-				comm := string(e.Comm[:])
-				// Null-terminated string handling
-				for i, c := range comm {
-					if c == 0 {
-						comm = comm[:i]
-						break
-					}
+				if len(events) == 0 {
+					continue
 				}
 
-				if _, ok := procMap[e.PID]; !ok {
-					procMap[e.PID] = &procEvents{comm: comm}
+				msg := r.Probe.Aggregate(events)
+				if msg == nil {
+					continue
 				}
-				procMap[e.PID].latencyUs = append(procMap[e.PID].latencyUs, latUs)
+
+				// Route the probe's aggregate to the correct field
+				// on MetricsSnapshot based on its Go type.
+				switch m := msg.(type) {
+				case *pb.DiskIOData:
+					snap.DiskIo = m
+				default:
+					log.Printf("[%s] unknown aggregate type %T, skipping",
+						r.Probe.Name(), msg)
+				}
 			}
 
-			// Compute stats per process
-			var allStats []*metrics.IOLatencyStats
-			for pid, pe := range procMap {
-				p50, p99, avg, max := metrics.ComputePercentiles(pe.latencyUs)
-				buckets := metrics.ComputeBuckets(pe.latencyUs)
-
-				allStats = append(allStats, &metrics.IOLatencyStats{
-					PID:           int32(pid),
-					Comm:          pe.comm,
-					TotalIOCount:  int64(len(pe.latencyUs)),
-					P50LatencyUs:  p50,
-					P99LatencyUs:  p99,
-					AvgLatencyUs:  avg,
-					MaxLatencyUs:  max,
-					LatencyBucket: buckets,
-				})
-			}
-
-			// Update the server's stats (protected by RWMutex)
-			srv.mu.Lock()
-			srv.latestStats = allStats
-			srv.timestampNs = time.Now().UnixNano()
-			srv.mu.Unlock()
+			srv.SetSnapshot(snap)
 		}
 	}()
 
-	// ── Wait for shutdown signal ───────────────────────────────────────
+	// ── Wait for shutdown signal ─────────────────────────────────────────
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
 
 	log.Println("Shutting down gracefully...")
 	shutdown.Store(true)
-	grpcServer.GracefulStop()
-	reader.Close()
-	loader.Unload(result)
+
+	// Give the goroutines a moment to notice the flag.
+	done := make(chan struct{})
+	go func() {
+		grpcServer.GracefulStop()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(shutdownTimeout):
+		log.Println("Shutdown timed out, forcing stop")
+		grpcServer.Stop()
+	}
+
 	log.Println("Daemon stopped")
 }
