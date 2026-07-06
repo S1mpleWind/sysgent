@@ -76,6 +76,21 @@ def execute_tool(
     raise ValueError(f"Unknown tool: {tool_name}")
 
 
+def _status_symbol(subscriber: IOMetricsSubscriber) -> str:
+    """Return a coloured status symbol for the daemon connection."""
+    return "🔴" if not subscriber.is_connected else "🟢"
+
+
+def _show_status(subscriber: IOMetricsSubscriber):
+    """Print a one-line daemon connection status."""
+    sym = _status_symbol(subscriber)
+    if subscriber.is_connected:
+        print(f"{sym} Daemon connected ({subscriber.server_address})")
+    else:
+        print(f"{sym} Daemon **disconnected** — data may be stale. "
+              f"Run 'sudo make run-daemon' in another terminal.")
+
+
 def main():
     # Read system prompt
     prompt_dir = os.path.join(os.path.dirname(__file__), "prompts")
@@ -109,8 +124,8 @@ def main():
     # Conversation history
     messages = [{"role": "system", "content": system_prompt}]
 
-    print(f"\n=== SysGent ready (model: {model}) ===")
-    print("Type 'exit' to quit, 'reset' to clear history.\n")
+    print(f"\n{_status_symbol(subscriber)}=== SysGent ready (model: {model}) ===")
+    print("Type 'exit' to quit, 'reset' to clear history, 'status' to check daemon.\n")
 
     while True:
         try:
@@ -127,6 +142,9 @@ def main():
         if user_input.lower() == "reset":
             messages = [{"role": "system", "content": system_prompt}]
             print("[System] Conversation history cleared.\n")
+            continue
+        if user_input.lower() == "status":
+            _show_status(subscriber)
             continue
 
         messages.append({"role": "user", "content": user_input})

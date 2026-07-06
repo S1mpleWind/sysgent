@@ -90,4 +90,7 @@ run-agent:
 clean:
 	rm -f $(EBPF_OBJ) $(DAEMON_BIN)
 	rm -rf bin/
-	@echo "Cleaned build artifacts"
+	rm -f $(PROTO_GO_DIR)/*.go
+	rm -f $(PROTO_PY_DIR)/*_pb2.py $(PROTO_PY_DIR)/*_pb2_grpc.py
+	rm -rf __pycache__ */__pycache__ */*/__pycache__
+	@echo "Cleaned all build artifacts and generated code"

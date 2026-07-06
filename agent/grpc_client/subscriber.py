@@ -8,9 +8,15 @@ import grpc
 from agent.grpc_client import agent_pb2
 from agent.grpc_client import agent_pb2_grpc
 
+_RECONNECT_DELAY_SEC = 2.0   # delay between reconnection attempts
+_MAX_RECONNECT_DELAY = 30.0  # never wait longer than this between retries
+
 
 class IOMetricsSubscriber:
-    """gRPC client that continuously receives IO latency snapshots."""
+    """gRPC client that continuously receives IO latency snapshots.
+
+    Automatically reconnects when the daemon restarts or the connection drops.
+    """
 
     def __init__(self, server_address="localhost:50051"):
         self.server_address = server_address
@@ -20,28 +26,51 @@ class IOMetricsSubscriber:
         self._history = deque(maxlen=60)  # 60 seconds sliding window
         self._lock = threading.Lock()
         self._connected = False
+        self._stopped = False
 
     def start_streaming(self):
         """Start a background thread that continuously receives data."""
         def _receive():
-            try:
-                # Use default 1000ms interval
-                for snapshot in self.stub.StreamMetrics(
-                    agent_pb2.StreamRequest(interval_ms=1000)
-                ):
-                    with self._lock:
-                        self._latest_snapshot = snapshot
-                        self._history.append(snapshot)
-                        self._connected = True
-            except grpc.RpcError as e:
-                print(f"[Subscriber] gRPC stream error: {e.code()}: {e.details()}")
-                self._connected = False
-            except Exception as e:
-                print(f"[Subscriber] Unexpected error: {e}")
-                self._connected = False
+            backoff = _RECONNECT_DELAY_SEC
+            while not self._stopped:
+                try:
+                    for snapshot in self.stub.StreamMetrics(
+                        agent_pb2.StreamRequest(interval_ms=1000)
+                    ):
+                        with self._lock:
+                            self._latest_snapshot = snapshot
+                            self._history.append(snapshot)
+                            self._connected = True
+                        backoff = _RECONNECT_DELAY_SEC  # reset on successful receive
+                except grpc.RpcError as e:
+                    if self._stopped:
+                        break
+                    code = e.code()
+                    if code == grpc.StatusCode.CANCELLED:
+                        break
+                    print(f"[Subscriber] gRPC stream error: {code.name}: {e.details()}")
+                except Exception as e:
+                    if self._stopped:
+                        break
+                    print(f"[Subscriber] Unexpected error: {e}")
+
+                # Connection lost — mark disconnected and retry
+                with self._lock:
+                    self._connected = False
+                if not self._stopped:
+                    print(f"[Subscriber] Reconnecting in {backoff:.0f}s ...")
+                    time.sleep(backoff)
+                    backoff = min(backoff * 1.5, _MAX_RECONNECT_DELAY)
 
         thread = threading.Thread(target=_receive, daemon=True, name="grpc-receiver")
         thread.start()
+
+    def stop(self):
+        """Signal the receiver thread to stop and shut down the gRPC channel."""
+        self._stopped = True
+        self.channel.close()
+        with self._lock:
+            self._connected = False
 
     def get_formatted_histogram(self) -> str:
         """Return current IO latency data as a formatted Markdown string."""
