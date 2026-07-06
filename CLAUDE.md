@@ -67,7 +67,16 @@ make clean
 # Run Go tests (single package)
 go test ./daemon/pkg/metrics/ -v
 
-# Run a single test
+# Run Go tests (external test directory)
+go test ./tests/... -v
+
+# Run all Go tests (source + external)
+go test ./... -v
+
+# Run a single test (external test directory)
+go test ./tests/metrics/ -run TestComputePercentiles_Empty -v
+
+# Run a single test (source-adjacent)
 go test ./daemon/pkg/metrics/ -run TestComputePercentiles_Empty -v
 ```
 

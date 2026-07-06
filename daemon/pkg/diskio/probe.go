@@ -19,9 +19,9 @@ import (
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-// ioEvent matches the packed C struct io_event_t in ebpf/headers/common.h.
+// IOEvent matches the packed C struct io_event_t in ebpf/headers/common.h.
 // Raw-buffer layout (36 bytes): PID(4) + Sector(8) + LatencyNs(8) + Comm(16).
-type ioEvent struct {
+type IOEvent struct {
 	PID       uint32
 	Sector    uint64
 	LatencyNs uint64
@@ -108,7 +108,7 @@ func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 			len(rawSample), rawEventSize)
 	}
 
-	var e ioEvent
+	var e IOEvent
 	e.PID = binary.LittleEndian.Uint32(rawSample[0:4])
 	e.Sector = binary.LittleEndian.Uint64(rawSample[4:12])
 	e.LatencyNs = binary.LittleEndian.Uint64(rawSample[12:20])
@@ -134,7 +134,7 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 	procMap := make(map[uint32]*procEvents)
 
 	for _, raw := range events {
-		e, ok := raw.(ioEvent)
+		e, ok := raw.(IOEvent)
 		if !ok {
 			continue
 		}

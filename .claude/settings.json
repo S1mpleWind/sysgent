@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(make proto *)",
+      "Bash(git add *)",
+      "Bash(git commit -m 'refactor\\(proto\\): wrap ProcessIOData in DiskIOData for multi-probe extensibility *)",
+      "Bash(go build *)",
+      "Bash(go vet *)",
+      "Bash(go test *)",
+      "Bash(git commit -m 'refactor\\(daemon\\): introduce Probe interface and DiskIO probe implementation *)",
+      "Bash(git checkout *)"
+    ]
+  }
+}

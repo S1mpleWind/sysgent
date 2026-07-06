@@ -1,10 +1,11 @@
-package diskio
+package diskio_test
 
 import (
 	"math"
 	"testing"
 
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
 )
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -47,7 +48,7 @@ func makeSample(pid uint32, sector uint64, latencyNs uint64, comm string) []byte
 // ── Parse ────────────────────────────────────────────────────────────────────
 
 func TestParse_NormalSample(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 	raw := makeSample(1234, 1<<32+1, 1_500_000, "dd")
 
 	event, err := p.Parse(raw)
@@ -55,9 +56,9 @@ func TestParse_NormalSample(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	e, ok := event.(ioEvent)
+	e, ok := event.(diskio.IOEvent)
 	if !ok {
-		t.Fatalf("expected ioEvent, got %T", event)
+		t.Fatalf("expected IOEvent, got %T", event)
 	}
 
 	if e.PID != 1234 {
@@ -75,15 +76,14 @@ func TestParse_NormalSample(t *testing.T) {
 }
 
 func TestParse_LargeSector(t *testing.T) {
-	// Verify the u64 sector field doesn't truncate on values > 2^32.
-	p := &Probe{}
-	raw := makeSample(1, 5_000_000_000, 100_000, "test") // 5e9 > 2^32
+	p := &diskio.Probe{}
+	raw := makeSample(1, 5_000_000_000, 100_000, "test")
 
 	event, err := p.Parse(raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	e := event.(ioEvent)
+	e := event.(diskio.IOEvent)
 
 	if e.Sector != 5_000_000_000 {
 		t.Errorf("Sector: got %d, want %d (truncation detected)", e.Sector, 5_000_000_000)
@@ -91,22 +91,22 @@ func TestParse_LargeSector(t *testing.T) {
 }
 
 func TestParse_ShortSample(t *testing.T) {
-	p := &Probe{}
-	_, err := p.Parse([]byte{0, 1, 2}) // only 3 bytes
+	p := &diskio.Probe{}
+	_, err := p.Parse([]byte{0, 1, 2})
 	if err == nil {
 		t.Fatal("expected error for short sample, got nil")
 	}
 }
 
 func TestParse_ZeroValues(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 	raw := makeSample(0, 0, 0, "")
 
 	event, err := p.Parse(raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	e := event.(ioEvent)
+	e := event.(diskio.IOEvent)
 
 	if e.PID != 0 || e.Sector != 0 || e.LatencyNs != 0 {
 		t.Errorf("expected all zero, got PID=%d Sector=%d LatencyNs=%d",
@@ -115,14 +115,14 @@ func TestParse_ZeroValues(t *testing.T) {
 }
 
 func TestParse_MaxValues(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 	raw := makeSample(math.MaxUint32, math.MaxUint64, math.MaxUint64, "abcdefghijklmno")
 
 	event, err := p.Parse(raw)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	e := event.(ioEvent)
+	e := event.(diskio.IOEvent)
 
 	if e.PID != math.MaxUint32 {
 		t.Errorf("PID: got %d, want MaxUint32", e.PID)
@@ -138,7 +138,7 @@ func TestParse_MaxValues(t *testing.T) {
 // ── Aggregate ────────────────────────────────────────────────────────────────
 
 func TestAggregate_Empty(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 	msg := p.Aggregate(nil)
 	if msg != nil {
 		t.Fatalf("expected nil for empty input, got %T", msg)
@@ -151,7 +151,7 @@ func TestAggregate_Empty(t *testing.T) {
 }
 
 func TestAggregate_SingleEvent(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 	raw := makeSample(42, 100, 2_500_000, "test-app")
 	event, _ := p.Parse(raw)
 
@@ -179,7 +179,6 @@ func TestAggregate_SingleEvent(t *testing.T) {
 	if proc.TotalIoCount != 1 {
 		t.Errorf("TotalIoCount: got %d, want 1", proc.TotalIoCount)
 	}
-	// 2_500_000 ns = 2500 μs
 	if proc.P50LatencyUs != 2500.0 {
 		t.Errorf("P50: got %f, want 2500.0", proc.P50LatencyUs)
 	}
@@ -189,18 +188,17 @@ func TestAggregate_SingleEvent(t *testing.T) {
 	if proc.MaxLatencyUs != 2500.0 {
 		t.Errorf("Max: got %f, want 2500.0", proc.MaxLatencyUs)
 	}
-	// 2500 μs falls in the 1-5ms bucket
 	if proc.LatencyBuckets["1-5ms"] != 1 {
 		t.Errorf("bucket 1-5ms: got %d, want 1", proc.LatencyBuckets["1-5ms"])
 	}
 }
 
 func TestAggregate_MultiplePIDs(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 
-	e1, _ := p.Parse(makeSample(1, 0, 1_000_000, "proc-a")) // 1000 μs → 0-1ms
-	e2, _ := p.Parse(makeSample(2, 0, 10_000_000, "proc-b")) // 10000 μs → 5-20ms
-	e3, _ := p.Parse(makeSample(1, 1, 2_000_000, "proc-a")) // 2000 μs → 1-5ms
+	e1, _ := p.Parse(makeSample(1, 0, 1_000_000, "proc-a"))
+	e2, _ := p.Parse(makeSample(2, 0, 10_000_000, "proc-b"))
+	e3, _ := p.Parse(makeSample(1, 1, 2_000_000, "proc-a"))
 
 	msg := p.Aggregate([]interface{}{e1, e2, e3})
 	data := msg.(*pb.DiskIOData)
@@ -209,7 +207,6 @@ func TestAggregate_MultiplePIDs(t *testing.T) {
 		t.Fatalf("expected 2 processes, got %d", len(data.Processes))
 	}
 
-	// Find each PID and verify
 	var procA, procB *pb.ProcessIOData
 	for _, proc := range data.Processes {
 		switch proc.Pid {
@@ -233,11 +230,9 @@ func TestAggregate_MultiplePIDs(t *testing.T) {
 	if procA.Comm != "proc-a" {
 		t.Errorf("proc-a comm: got %q, want \"proc-a\"", procA.Comm)
 	}
-	// Average of [1000, 2000] μs = 1500
 	if procA.AvgLatencyUs != 1500.0 {
 		t.Errorf("proc-a avg: got %f, want 1500.0", procA.AvgLatencyUs)
 	}
-	// Min is 1000, P50 depends on nearest-rank: 2*50/100=1 → sorted[1]=2000
 	if procA.P50LatencyUs != 2000.0 {
 		t.Errorf("proc-a P50: got %f, want 2000.0", procA.P50LatencyUs)
 	}
@@ -251,9 +246,8 @@ func TestAggregate_MultiplePIDs(t *testing.T) {
 }
 
 func TestAggregate_NullTerminatedComm(t *testing.T) {
-	p := &Probe{}
+	p := &diskio.Probe{}
 
-	// Comm field padded with null bytes after 'mysql'.
 	raw := makeSample(3306, 0, 500_000, "mysql\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 	event, _ := p.Parse(raw)
 
@@ -267,10 +261,8 @@ func TestAggregate_NullTerminatedComm(t *testing.T) {
 }
 
 func TestAggregate_UnknownTypeIgnored(t *testing.T) {
-	p := &Probe{}
-	// Pass a non-ioEvent value; Aggregate should skip it silently.
-	msg := p.Aggregate([]interface{}{"this is not an ioEvent"})
-	// No valid events → nil result
+	p := &diskio.Probe{}
+	msg := p.Aggregate([]interface{}{"this is not an IOEvent"})
 	if msg != nil {
 		t.Fatal("expected nil when only invalid events are passed")
 	}
@@ -283,4 +275,4 @@ var _ interface {
 	ObjectPath() string
 	EventsMapName() string
 	EventSize() int
-} = (*Probe)(nil)
+} = (*diskio.Probe)(nil)
