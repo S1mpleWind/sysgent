@@ -114,6 +114,48 @@ class IOMetricsSubscriber:
 
             return "\n".join(lines)
 
+    def get_formatted_sched_latency(self) -> str:
+        """Return current CPU scheduling-latency data as a formatted Markdown string."""
+        with self._lock:
+            if not self._latest_snapshot:
+                return "**暂无数据**（守护进程未连接或尚未收到数据）"
+
+            snapshot = self._latest_snapshot
+
+            # Extract CPU data from the optional CPUSchedData wrapper.
+            # When no CPU probe is active, HasField('cpu') is False.
+            if not snapshot.HasField('cpu'):
+                return "**暂无数据**（守护进程已连接，但无 CPU 调度数据）"
+
+            cpu_data = snapshot.cpu
+            lines = []
+            lines.append("### 🖥️ 实时 CPU 调度延迟概览")
+            lines.append("")
+            lines.append(
+                "| 线程 | TID | 唤醒次数 | P50(μs) | P99(μs) | "
+                "平均(μs) | 最大(μs) | 延迟分布 |"
+            )
+            lines.append(
+                "|------|-----|----------|---------|---------|"
+                "---------|---------|---------|"
+            )
+
+            if not cpu_data.processes:
+                lines.append("| （无活跃调度事件） |")
+            else:
+                for proc in cpu_data.processes:
+                    buckets_str = " ".join(
+                        [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
+                    )
+                    lines.append(
+                        f"| {proc.comm} | {proc.pid} | {proc.total_wakeups} | "
+                        f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                        f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
+                        f"{buckets_str} |"
+                    )
+
+            return "\n".join(lines)
+
     def get_latest_snapshot(self):
         """Get the latest raw snapshot."""
         with self._lock:

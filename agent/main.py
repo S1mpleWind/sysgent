@@ -18,6 +18,10 @@ else:
     print(f"No .env file found at {env_path}, using environment variables")
 
 from agent.grpc_client.subscriber import IOMetricsSubscriber
+from agent.tools.cpu_tools import (
+    QUERY_CPU_SCHED_LATENCY_SCHEMA,
+    query_cpu_sched_latency,
+)
 from agent.tools.io_tools import (
     QUERY_IO_LATENCY_HISTOGRAM_SCHEMA,
     query_io_latency_histogram,
@@ -73,6 +77,8 @@ def execute_tool(
     """Execute a tool call requested by the LLM."""
     if tool_name == "query_io_latency_histogram":
         return query_io_latency_histogram(subscriber)
+    if tool_name == "query_cpu_sched_latency":
+        return query_cpu_sched_latency(subscriber)
     raise ValueError(f"Unknown tool: {tool_name}")
 
 
@@ -119,7 +125,7 @@ def main():
               f"Make sure it's running with: sudo make run-daemon")
 
     # Available tools
-    tools = [QUERY_IO_LATENCY_HISTOGRAM_SCHEMA]
+    tools = [QUERY_IO_LATENCY_HISTOGRAM_SCHEMA, QUERY_CPU_SCHED_LATENCY_SCHEMA]
 
     # Conversation history
     messages = [{"role": "system", "content": system_prompt}]
