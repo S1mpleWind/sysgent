@@ -1,8 +1,8 @@
 SHELL := /bin/bash
 
 # ─── Paths ──────────────────────────────────────────────────────────────────
-EBPF_SRC := ebpf/probes/block_io.c
-EBPF_OBJ := ebpf/probes/block_io.o
+EBPF_SRCS := ebpf/probes/block_io.c ebpf/probes/cpu_sched.c
+EBPF_OBJS := $(EBPF_SRCS:.c=.o)
 EBPF_HEADERS := ebpf/headers
 
 DAEMON_SRC := daemon/cmd/main.go
@@ -33,14 +33,14 @@ build: build-ebpf build-daemon build-agent
 	@echo "=== All components built successfully ==="
 
 # ─── Build eBPF ──────────────────────────────────────────────────────────────
-build-ebpf: $(EBPF_OBJ)
+build-ebpf: $(EBPF_OBJS)
 
-$(EBPF_OBJ): $(EBPF_SRC) $(EBPF_HEADERS)/common.h
+ebpf/probes/%.o: ebpf/probes/%.c $(EBPF_HEADERS)/common.h $(EBPF_HEADERS)/bpf_helpers.h
 	@mkdir -p $(dir $@)
 	$(CLANG) -O2 -target bpf -g \
 		-I $(EBPF_HEADERS) \
 		-I /usr/include/x86_64-linux-gnu \
-		-c $(EBPF_SRC) \
+		-c $< \
 		-o $@
 	@echo "eBPF object built: $@"
 
@@ -88,7 +88,7 @@ run-agent:
 
 # ─── Clean ───────────────────────────────────────────────────────────────────
 clean:
-	rm -f $(EBPF_OBJ) $(DAEMON_BIN)
+	rm -f $(EBPF_OBJS) $(DAEMON_BIN)
 	rm -rf bin/
 	rm -f $(PROTO_GO_DIR)/*.go
 	rm -f $(PROTO_PY_DIR)/*_pb2.py $(PROTO_PY_DIR)/*_pb2_grpc.py

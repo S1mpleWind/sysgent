@@ -13,4 +13,16 @@ struct io_event_t {
 
 _Static_assert(sizeof(struct io_event_t) == 36, "io_event_t must be 36 bytes");
 
+/* sched_event_t is serialized via perf_event_array (raw bytes), same packed
+ * convention as io_event_t. The daemon's cpusched.Probe.Parse reads it at
+ * fixed offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm.      */
+struct sched_event_t {
+    unsigned int pid;               /* offset 0, size 4  — woken thread's TID */
+    unsigned int cpu;               /* offset 4, size 4  — CPU it ran on       */
+    unsigned long long latency_ns;  /* offset 8, size 8  — wakeup→run delay   */
+    char comm[16];                  /* offset 16, size 16 */
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct sched_event_t) == 32, "sched_event_t must be 32 bytes");
+
 #endif /* __COMMON_H */
