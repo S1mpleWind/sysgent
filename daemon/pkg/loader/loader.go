@@ -3,16 +3,21 @@ package loader
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/features"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 )
 
-// LoadResult holds the loaded eBPF collection and map references.
+// LoadResult holds the loaded eBPF collection and its tracepoint links.
+// The events (PERF_EVENT_ARRAY) map is resolved by the caller via the
+// probe's EventsMapName() — the loader deliberately does not hardcode any
+// map name, so one loader serves every probe type.
 type LoadResult struct {
 	Collection *ebpf.Collection
-	Events     *ebpf.Map // perf_event_array map
+	Links      []link.Link // attached tracepoint links, closed on Unload
 }
 
 // Load loads the eBPF program from the specified .o file path.
@@ -58,23 +63,58 @@ func Load(objPath string) (*LoadResult, error) {
 		return nil, fmt.Errorf("load eBPF collection: %w", err)
 	}
 
-	// Get reference to the perf event array map
-	events := coll.Maps["io_events"]
-	if events == nil {
+	// Attach tracepoint programs so the kernel actually invokes them.
+	// ebpf.NewCollection loads but never attaches; without this the perf
+	// readers would stay empty forever.
+	links, err := attachTracepoints(coll, spec)
+	if err != nil {
 		coll.Close()
-		return nil, fmt.Errorf("io_events map not found in eBPF object")
+		return nil, err
 	}
 
 	return &LoadResult{
 		Collection: coll,
-		Events:     events,
+		Links:      links,
 	}, nil
 }
 
-// Unload safely unloads an eBPF collection.
+// attachTracepoints attaches every SEC("tracepoint/<group>/<name>") program in
+// the spec to its kernel tracepoint and returns the resulting links.
+func attachTracepoints(coll *ebpf.Collection, spec *ebpf.CollectionSpec) ([]link.Link, error) {
+	var links []link.Link
+	for _, prog := range spec.Programs {
+		rest, ok := strings.CutPrefix(prog.SectionName, "tracepoint/")
+		if !ok {
+			continue // not a tracepoint program (e.g. license section is skipped)
+		}
+		group, name, ok := strings.Cut(rest, "/")
+		if !ok {
+			return nil, fmt.Errorf("invalid tracepoint section %q", prog.SectionName)
+		}
+		attached, ok := coll.Programs[prog.Name]
+		if !ok {
+			return nil, fmt.Errorf("program %q not found in loaded collection", prog.Name)
+		}
+
+		l, err := link.Tracepoint(group, name, attached, nil)
+		if err != nil {
+			for _, ll := range links {
+				ll.Close()
+			}
+			return nil, fmt.Errorf("attach tracepoint %s/%s: %w", group, name, err)
+		}
+		links = append(links, l)
+	}
+	return links, nil
+}
+
+// Unload safely detaches tracepoints and unloads an eBPF collection.
 func Unload(result *LoadResult) {
 	if result == nil || result.Collection == nil {
 		return
+	}
+	for _, l := range result.Links {
+		l.Close()
 	}
 	result.Collection.Close()
 }

@@ -81,14 +81,20 @@ func (p *Probe) Load(objPath string) (*ebpf.Collection, error) {
 }
 
 // Unload tears down the eBPF collection previously loaded by Load.
+// It delegates to loader.Unload so attached tracepoint links are detached
+// before the collection is closed (links leak the programs otherwise).
 func (p *Probe) Unload(coll *ebpf.Collection) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if coll != nil {
-		coll.Close()
+	if p.loadResult != nil {
+		loader.Unload(p.loadResult)
+		p.loadResult = nil
+		return
 	}
-	p.loadResult = nil
+	if coll != nil {
+		coll.Close() // fallback: no loader result to unwind, close directly
+	}
 }
 
 // EventSize returns the byte size of each raw io_event_t sample.
