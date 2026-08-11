@@ -129,3 +129,66 @@ func TestComputeBuckets_Boundary(t *testing.T) {
 		t.Errorf("5-20ms expected 1, got %d", b["5-20ms"])
 	}
 }
+
+// ---------- ComputeSchedBuckets ----------
+
+func TestComputeSchedBuckets_Empty(t *testing.T) {
+	b := metrics.ComputeSchedBuckets(nil)
+	expectedBuckets := 5
+	if len(b) != expectedBuckets {
+		t.Fatalf("expected %d buckets, got %d", expectedBuckets, len(b))
+	}
+	for name, count := range b {
+		if count != 0 {
+			t.Fatalf("bucket %s should be 0, got %d", name, count)
+		}
+	}
+}
+
+func TestComputeSchedBuckets_AllRanges(t *testing.T) {
+	vals := []float64{
+		25,    // 0-50us
+		100,   // 50-200us
+		500,   // 200us-1ms
+		3000,  // 1-5ms
+		8000,  // >5ms
+	}
+	b := metrics.ComputeSchedBuckets(vals)
+
+	if b["0-50us"] != 1 {
+		t.Errorf("0-50us expected 1, got %d", b["0-50us"])
+	}
+	if b["50-200us"] != 1 {
+		t.Errorf("50-200us expected 1, got %d", b["50-200us"])
+	}
+	if b["200us-1ms"] != 1 {
+		t.Errorf("200us-1ms expected 1, got %d", b["200us-1ms"])
+	}
+	if b["1-5ms"] != 1 {
+		t.Errorf("1-5ms expected 1, got %d", b["1-5ms"])
+	}
+	if b[">5ms"] != 1 {
+		t.Errorf(">5ms expected 1, got %d", b[">5ms"])
+	}
+}
+
+func TestComputeSchedBuckets_Boundary(t *testing.T) {
+	vals := []float64{
+		0,    // 0-50us
+		50,   // 0-50us (exact boundary, <= 50)
+		51,   // 50-200us
+		200,  // 50-200us (exact boundary)
+		201,  // 200us-1ms
+	}
+	b := metrics.ComputeSchedBuckets(vals)
+
+	if b["0-50us"] != 2 {
+		t.Errorf("0-50us expected 2, got %d", b["0-50us"])
+	}
+	if b["50-200us"] != 2 {
+		t.Errorf("50-200us expected 2, got %d", b["50-200us"])
+	}
+	if b["200us-1ms"] != 1 {
+		t.Errorf("200us-1ms expected 1, got %d", b["200us-1ms"])
+	}
+}

@@ -4,16 +4,31 @@ import (
 	"sort"
 )
 
-// Bucket thresholds in microseconds.
-var bucketThresholds = []struct {
+// bucketThreshold defines one latency histogram bucket.
+type bucketThreshold struct {
 	Name  string
-	Limit float64 // microseconds (inclusive upper bound)
-}{
+	Limit float64 // microseconds (inclusive upper bound); -1 means unlimited (catch-all)
+}
+
+// ioBucketThresholds are the block-I/O latency buckets in microseconds.
+var ioBucketThresholds = []bucketThreshold{
 	{"0-1ms", 1000},
 	{"1-5ms", 5000},
 	{"5-20ms", 20000},
 	{"20-100ms", 100000},
 	{">100ms", -1}, // -1 means unlimited
+}
+
+// schedBucketThresholds are the scheduling wakeup-latency buckets in
+// microseconds. Run-queue delays are typically far smaller than I/O, so the
+// first two buckets go below 1ms to expose CPU contention (0-50us healthy,
+// >200us under load).
+var schedBucketThresholds = []bucketThreshold{
+	{"0-50us", 50},
+	{"50-200us", 200},
+	{"200us-1ms", 1000},
+	{"1-5ms", 5000},
+	{">5ms", -1}, // -1 means unlimited
 }
 
 // IOLatencyStats holds computed statistics for a single process.
@@ -64,32 +79,35 @@ func ComputePercentiles(latencies []float64) (p50, p99, avg, max float64) {
 	return p50, p99, avg, max
 }
 
-// ComputeBuckets returns a map of bucket name → count for the given latencies (microseconds).
-func ComputeBuckets(latencies []float64) map[string]int64 {
+// computeBuckets bins latencies (microseconds) into the given threshold
+// buckets. Thresholds are evaluated in order and the catch-all bucket
+// (Limit < 0) always matches, so every latency is assigned exactly once.
+func computeBuckets(latencies []float64, thresholds []bucketThreshold) map[string]int64 {
 	buckets := make(map[string]int64)
-	for _, b := range bucketThresholds {
+	for _, b := range thresholds {
 		buckets[b.Name] = 0
 	}
 
 	for _, lat := range latencies {
-		assigned := false
-		for _, b := range bucketThresholds {
-			if b.Limit < 0 {
+		for _, b := range thresholds {
+			if b.Limit < 0 || lat <= b.Limit {
 				buckets[b.Name]++
-				assigned = true
 				break
 			}
-			if lat <= b.Limit {
-				// Convert threshold name for bucket: use original bucket name
-				buckets[b.Name]++
-				assigned = true
-				break
-			}
-		}
-		if !assigned {
-			buckets[">100ms"]++
 		}
 	}
 
 	return buckets
+}
+
+// ComputeBuckets returns the block-I/O latency bucket histogram for the given
+// latencies (microseconds).
+func ComputeBuckets(latencies []float64) map[string]int64 {
+	return computeBuckets(latencies, ioBucketThresholds)
+}
+
+// ComputeSchedBuckets returns the scheduling wakeup-latency bucket histogram
+// for the given latencies (microseconds).
+func ComputeSchedBuckets(latencies []float64) map[string]int64 {
+	return computeBuckets(latencies, schedBucketThresholds)
 }

@@ -21,8 +21,8 @@ message MetricsSnapshot {
   int64 timestamp_unix_ns = 1;
 
   // 各探针维度的数据。字段号 10+ 预留给不同探针类型：
-  DiskIOData disk_io = 10;
-  // CPUData    cpu    = 11;  // Phase 2
+  DiskIOData  disk_io = 10;
+  CPUSchedData cpu     = 11;  // Phase 2: CPU 调度延迟
   // MemoryData memory = 12;  // Phase 3
 }
 
@@ -46,4 +46,28 @@ message ProcessIOData {
 
   map<string, int64> latency_buckets = 8;
   // 延迟分布分桶，如 {"0-1ms": 120, "1-5ms": 30, "5-20ms": 8, "20-100ms": 3, ">100ms": 1}
+}
+
+// ── CPU 调度维度 ──────────────────────────────────────────────────────────────
+
+// CPUSchedData 封装一个聚合周期内所有线程的调度延迟指标。
+// 调度延迟 = 任务被唤醒(sched_wakeup)到真正调度上 CPU(sched_switch)的排队时间。
+message CPUSchedData {
+  repeated ProcessSchedData processes = 1;
+}
+
+// ProcessSchedData 描述单个线程在聚合窗口内的调度延迟统计。
+// 注意按 TID(线程)分组，与 IO 维度的 TGID(进程)不同。
+message ProcessSchedData {
+  int32 pid = 1;                    // TID(线程 id)
+  string comm = 2;
+  int64 total_wakeups = 3;          // 窗口内实测的唤醒→运行样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数唤醒延迟，微秒
+  double p99_latency_us = 5;        // P99 唤醒延迟，微秒
+  double avg_latency_us = 6;        // 平均唤醒延迟，微秒
+  double max_latency_us = 7;        // 最大唤醒延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 唤醒延迟分桶，如 {"0-50us": 500, "50-200us": 80, "200us-1ms": 20, "1-5ms": 3, ">5ms": 1}
 }

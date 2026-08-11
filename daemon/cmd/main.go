@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/cpusched"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/probe"
 )
@@ -155,7 +156,7 @@ func main() {
 	// To add a new probe dimension, create its package and append here.
 	runners := []*probeRunner{
 		{Probe: diskio.NewProbe()},
-		// Phase 2: {Probe: cpusched.NewProbe()},
+		{Probe: cpusched.NewProbe()},
 	}
 
 	// ── Load each probe's eBPF object ─────────────────────────────────────
@@ -257,6 +258,8 @@ func main() {
 				switch m := msg.(type) {
 				case *pb.DiskIOData:
 					snap.DiskIo = m
+				case *pb.CPUSchedData:
+					snap.Cpu = m
 				default:
 					log.Printf("[%s] unknown aggregate type %T, skipping",
 						r.Probe.Name(), msg)
