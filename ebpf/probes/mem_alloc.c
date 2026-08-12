@@ -19,6 +19,15 @@
  *
  * tracepoint layouts are defined manually (no vmlinux.h), verified against
  * the vmscan and kmem tracefs format files at runtime.
+ *
+ * NOTE: pid is read via bpf_get_current_pid_tgid() >> 32, never via
+ * ctx->common_pid. The packed ctx struct makes clang read common_pid (an s32
+ * on the shared trace_event common header, offsets 4-7) as four byte-loads,
+ * and the verifier rejects those (invalid bpf_context access off=5 size=1).
+ * common_pid IS the current task's TGID for all three tracepoints (direct
+ * reclaim and page allocation run synchronously in the allocating process),
+ * so the helper returns the same value with no ctx deref. Same pattern as
+ * block_io.c.
  */
 #include <linux/bpf.h>
 #include "bpf_helpers.h"
@@ -112,7 +121,7 @@ struct {
 SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_begin")
 int trace_reclaim_begin(struct direct_reclaim_begin_ctx *ctx)
 {
-    u32 pid = (u32)ctx->common_pid;
+    u32 pid = bpf_get_current_pid_tgid() >> 32;
     if (pid == 0)
         return 0;
 
@@ -125,7 +134,7 @@ int trace_reclaim_begin(struct direct_reclaim_begin_ctx *ctx)
 SEC("tracepoint/vmscan/mm_vmscan_direct_reclaim_end")
 int trace_reclaim_end(struct direct_reclaim_end_ctx *ctx)
 {
-    u32 pid = (u32)ctx->common_pid;
+    u32 pid = bpf_get_current_pid_tgid() >> 32;
     u64 *start = bpf_map_lookup_elem(&reclaim_starts, &pid);
     if (start == NULL)
         return 0; /* begin not captured (probe attached mid-reclaim) */
@@ -149,7 +158,7 @@ int trace_reclaim_end(struct direct_reclaim_end_ctx *ctx)
 SEC("tracepoint/kmem/mm_page_alloc")
 int trace_page_alloc(struct page_alloc_ctx *ctx)
 {
-    u32 pid = (u32)ctx->common_pid;
+    u32 pid = bpf_get_current_pid_tgid() >> 32;
     if (pid == 0)
         return 0;
 
