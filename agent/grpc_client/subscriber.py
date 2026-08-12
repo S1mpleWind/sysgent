@@ -156,6 +156,67 @@ class IOMetricsSubscriber:
 
             return "\n".join(lines)
 
+    def get_formatted_mem(self) -> str:
+        """Return current memory-pressure data as a formatted Markdown string.
+
+        Two tables: direct-reclaim latency (per process) and page-allocation
+        counts (per process). Either may be empty — a healthy system shows no
+        reclaim at all, while the allocation counts always flow.
+        """
+        with self._lock:
+            if not self._latest_snapshot:
+                return "**暂无数据**（守护进程未连接或尚未收到数据）"
+
+            snapshot = self._latest_snapshot
+
+            # Extract memory data from the optional MemData wrapper.
+            # When no memory probe is active, HasField('mem') is False.
+            if not snapshot.HasField('mem'):
+                return "**暂无数据**（守护进程已连接，但无内存压力数据）"
+
+            mem_data = snapshot.mem
+            lines = []
+            lines.append("### 🧠 实时内存压力概览")
+            lines.append("")
+
+            # ── Direct-reclaim latency table ───────────────────────────────
+            lines.append("**直接回收延迟**")
+            lines.append(
+                "| 进程 | PID | 回收次数 | P50(μs) | P99(μs) | "
+                "平均(μs) | 最大(μs) | 延迟分布 |"
+            )
+            lines.append(
+                "|------|-----|----------|---------|---------|"
+                "---------|---------|---------|"
+            )
+            if not mem_data.reclaim:
+                lines.append("| （无直接回收事件 —— 内存健康信号） |")
+            else:
+                for proc in mem_data.reclaim:
+                    buckets_str = " ".join(
+                        [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
+                    )
+                    lines.append(
+                        f"| {proc.comm} | {proc.pid} | {proc.total_reclaims} | "
+                        f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                        f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
+                        f"{buckets_str} |"
+                    )
+
+            lines.append("")
+
+            # ── Page-allocation count table ────────────────────────────────
+            lines.append("**页分配计数**")
+            lines.append("| 进程 | PID | 页分配数 |")
+            lines.append("|------|-----|----------|")
+            if not mem_data.allocs:
+                lines.append("| （无分配事件） |")
+            else:
+                for proc in mem_data.allocs:
+                    lines.append(f"| {proc.comm} | {proc.pid} | {proc.alloc_count} |")
+
+            return "\n".join(lines)
+
     def get_latest_snapshot(self):
         """Get the latest raw snapshot."""
         with self._lock:

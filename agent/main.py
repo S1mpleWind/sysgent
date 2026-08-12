@@ -26,6 +26,10 @@ from agent.tools.io_tools import (
     QUERY_IO_LATENCY_HISTOGRAM_SCHEMA,
     query_io_latency_histogram,
 )
+from agent.tools.mem_tools import (
+    QUERY_MEM_PRESSURE_SCHEMA,
+    query_mem_pressure,
+)
 
 DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true", "yes")
 
@@ -79,6 +83,8 @@ def execute_tool(
         return query_io_latency_histogram(subscriber)
     if tool_name == "query_cpu_sched_latency":
         return query_cpu_sched_latency(subscriber)
+    if tool_name == "query_mem_pressure":
+        return query_mem_pressure(subscriber)
     raise ValueError(f"Unknown tool: {tool_name}")
 
 
@@ -125,7 +131,11 @@ def main():
               f"Make sure it's running with: sudo make run-daemon")
 
     # Available tools
-    tools = [QUERY_IO_LATENCY_HISTOGRAM_SCHEMA, QUERY_CPU_SCHED_LATENCY_SCHEMA]
+    tools = [
+        QUERY_IO_LATENCY_HISTOGRAM_SCHEMA,
+        QUERY_CPU_SCHED_LATENCY_SCHEMA,
+        QUERY_MEM_PRESSURE_SCHEMA,
+    ]
 
     # Conversation history
     messages = [{"role": "system", "content": system_prompt}]
