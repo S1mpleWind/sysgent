@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 
 # ─── Paths ──────────────────────────────────────────────────────────────────
-EBPF_SRCS := ebpf/probes/block_io.c ebpf/probes/cpu_sched.c
+EBPF_SRCS := ebpf/probes/block_io.c ebpf/probes/cpu_sched.c ebpf/probes/mem_alloc.c
 EBPF_OBJS := $(EBPF_SRCS:.c=.o)
 EBPF_HEADERS := ebpf/headers
 

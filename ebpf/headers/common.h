@@ -25,4 +25,28 @@ struct sched_event_t {
 
 _Static_assert(sizeof(struct sched_event_t) == 32, "sched_event_t must be 32 bytes");
 
+/* mem_event_t is serialized via perf_event_array (raw bytes), same packed
+ * convention as sched_event_t. The daemon's memalloc.Probe.Parse reads it at
+ * fixed offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm.        */
+struct mem_event_t {
+    unsigned int pid;               /* offset 0, size 4  — process that triggered reclaim */
+    unsigned int cpu;               /* offset 4, size 4  */
+    unsigned long long latency_ns;  /* offset 8, size 8  — direct-reclaim duration   */
+    char comm[16];                  /* offset 16, size 16 */
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct mem_event_t) == 32, "mem_event_t must be 32 bytes");
+
+/* alloc_count_t is the VALUE of the alloc_counts map (not sent via perf ring).
+ * The eBPF probe accumulates page-allocation counts in-kernel and the daemon
+ * reads the map each aggregation tick, decoding raw bytes at fixed offsets
+ * [0:8] count, [8:24] comm. The Go mirror struct lives in
+ * daemon/pkg/memalloc/probe.go (Count uint64 + Comm [16]byte, 24 bytes).      */
+struct alloc_count_t {
+    unsigned long long count;  /* offset 0, size 8  — page allocations since last drain */
+    char comm[16];             /* offset 8, size 16 — allocating process name        */
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct alloc_count_t) == 24, "alloc_count_t must be 24 bytes");
+
 #endif /* __COMMON_H */
