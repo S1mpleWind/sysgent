@@ -217,6 +217,54 @@ class IOMetricsSubscriber:
 
             return "\n".join(lines)
 
+    def get_formatted_net(self) -> str:
+        """Return current TCP connect-latency data as a formatted Markdown string.
+
+        Only successful client-side connects are measured (handshake time,
+        SYN sent → established). An idle system may show no connects at all —
+        that is not a fault, unlike a busy system's page-allocation counts.
+        """
+        with self._lock:
+            if not self._latest_snapshot:
+                return "**暂无数据**（守护进程未连接或尚未收到数据）"
+
+            snapshot = self._latest_snapshot
+
+            # Extract network data from the optional NetData wrapper.
+            # When no network probe is active, HasField('net') is False.
+            if not snapshot.HasField('net'):
+                return "**暂无数据**（守护进程已连接，但无网络连接数据）"
+
+            net_data = snapshot.net
+            lines = []
+            lines.append("### 🌐 实时网络连接延迟概览")
+            lines.append("")
+
+            lines.append("**TCP 建连延迟**")
+            lines.append(
+                "| 进程 | PID | 建连次数 | P50(μs) | P99(μs) | "
+                "平均(μs) | 最大(μs) | 延迟分布 |"
+            )
+            lines.append(
+                "|------|-----|----------|---------|---------|"
+                "---------|---------|---------|"
+            )
+            if not net_data.connects:
+                lines.append("| （窗口内无 TCP 建连事件） |")
+            else:
+                for proc in net_data.connects:
+                    buckets_str = " ".join(
+                        [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
+                    )
+                    lines.append(
+                        f"| {proc.comm} | {proc.pid} | {proc.total_connects} | "
+                        f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                        f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
+                        f"{buckets_str} |"
+                    )
+
+            return "\n".join(lines)
+
     def get_latest_snapshot(self):
         """Get the latest raw snapshot."""
         with self._lock:

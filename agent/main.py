@@ -30,6 +30,10 @@ from agent.tools.mem_tools import (
     QUERY_MEM_PRESSURE_SCHEMA,
     query_mem_pressure,
 )
+from agent.tools.net_tools import (
+    QUERY_NET_CONNECT_LATENCY_SCHEMA,
+    query_net_connect_latency,
+)
 
 DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true", "yes")
 
@@ -85,6 +89,8 @@ def execute_tool(
         return query_cpu_sched_latency(subscriber)
     if tool_name == "query_mem_pressure":
         return query_mem_pressure(subscriber)
+    if tool_name == "query_net_connect_latency":
+        return query_net_connect_latency(subscriber)
     raise ValueError(f"Unknown tool: {tool_name}")
 
 
@@ -135,6 +141,7 @@ def main():
         QUERY_IO_LATENCY_HISTOGRAM_SCHEMA,
         QUERY_CPU_SCHED_LATENCY_SCHEMA,
         QUERY_MEM_PRESSURE_SCHEMA,
+        QUERY_NET_CONNECT_LATENCY_SCHEMA,
     ]
 
     # Conversation history
