@@ -34,6 +34,7 @@ import (
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/cpusched"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/memalloc"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/probe"
 )
 
@@ -157,6 +158,7 @@ func main() {
 	runners := []*probeRunner{
 		{Probe: diskio.NewProbe()},
 		{Probe: cpusched.NewProbe()},
+		{Probe: memalloc.NewProbe()},
 	}
 
 	// ── Load each probe's eBPF object ─────────────────────────────────────
@@ -260,8 +262,45 @@ func main() {
 					snap.DiskIo = m
 				case *pb.CPUSchedData:
 					snap.Cpu = m
+				case *pb.MemData:
+					// The memory probe can populate MemData from either path
+					// (reclaim latency via perf, alloc counts via map), so
+					// merge sub-fields instead of overwriting.
+					if snap.Mem == nil {
+						snap.Mem = m
+					} else {
+						snap.Mem.Reclaim = append(snap.Mem.Reclaim, m.Reclaim...)
+						snap.Mem.Allocs = append(snap.Mem.Allocs, m.Allocs...)
+					}
 				default:
 					log.Printf("[%s] unknown aggregate type %T, skipping",
+						r.Probe.Name(), msg)
+				}
+			}
+
+			// Merge in-kernel counters (probes implementing probe.CounterProbe).
+			// These are drained each tick regardless of whether the perf ring
+			// produced any events, so they flow even when the latency signal is
+			// quiet (e.g. a healthy system with no direct reclaim).
+			for _, r := range runners {
+				cp, ok := r.Probe.(probe.CounterProbe)
+				if !ok {
+					continue
+				}
+				msg := cp.AggregateCounters()
+				if msg == nil {
+					continue
+				}
+				switch m := msg.(type) {
+				case *pb.MemData:
+					if snap.Mem == nil {
+						snap.Mem = m
+					} else {
+						snap.Mem.Reclaim = append(snap.Mem.Reclaim, m.Reclaim...)
+						snap.Mem.Allocs = append(snap.Mem.Allocs, m.Allocs...)
+					}
+				default:
+					log.Printf("[%s] unknown counter aggregate type %T, skipping",
 						r.Probe.Name(), msg)
 				}
 			}

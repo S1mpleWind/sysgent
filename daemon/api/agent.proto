@@ -23,7 +23,7 @@ message MetricsSnapshot {
   // 各探针维度的数据。字段号 10+ 预留给不同探针类型：
   DiskIOData  disk_io = 10;
   CPUSchedData cpu     = 11;  // Phase 2: CPU 调度延迟
-  // MemoryData memory = 12;  // Phase 3
+  MemData     mem     = 12;  // Phase 3: 内存压力(直接回收延迟 + 页分配计数)
 }
 
 // ── IO 维度 ──────────────────────────────────────────────────────────────────
@@ -70,4 +70,38 @@ message ProcessSchedData {
 
   map<string, int64> latency_buckets = 8;
   // 唤醒延迟分桶，如 {"0-50us": 500, "50-200us": 80, "200us-1ms": 20, "1-5ms": 3, ">5ms": 1}
+}
+
+// ── 内存维度 ──────────────────────────────────────────────────────────────────
+
+// MemData 封装一个聚合周期内的内存压力指标：每个进程的直接回收延迟统计，
+// 以及每个进程的页分配计数。
+message MemData {
+  repeated ProcessReclaimData reclaim = 1;  // 直接内存回收延迟
+  repeated ProcessAllocData  allocs  = 2;   // 页分配事件计数
+}
+
+// ProcessReclaimData 描述单个进程在聚合窗口内的直接回收延迟统计。
+// 直接回收 = 进程分配内存时内存不足，内核同步回收页(可能触发写回)。
+message ProcessReclaimData {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 total_reclaims = 3;         // 窗口内实测的回收样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数回收延迟，微秒
+  double p99_latency_us = 5;        // P99 回收延迟，微秒
+  double avg_latency_us = 6;        // 平均回收延迟，微秒
+  double max_latency_us = 7;        // 最大回收延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 回收延迟分桶，如 {"0-1ms": 5, "1-10ms": 2, "10-100ms": 1, "100ms-1s": 0, ">1s": 0}
+}
+
+// ProcessAllocData 描述单个进程在聚合窗口内的页分配次数。
+// 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
+// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+message ProcessAllocData {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 alloc_count = 3;            // 窗口内页分配次数
 }

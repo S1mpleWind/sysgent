@@ -71,6 +71,7 @@ type MetricsSnapshot struct {
 	// 各探针维度的数据。字段号 10+ 预留给不同探针类型：
 	DiskIo        *DiskIOData   `protobuf:"bytes,10,opt,name=disk_io,json=diskIo,proto3" json:"disk_io,omitempty"`
 	Cpu           *CPUSchedData `protobuf:"bytes,11,opt,name=cpu,proto3" json:"cpu,omitempty"` // Phase 2: CPU 调度延迟
+	Mem           *MemData      `protobuf:"bytes,12,opt,name=mem,proto3" json:"mem,omitempty"` // Phase 3: 内存压力(直接回收延迟 + 页分配计数)
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -122,6 +123,13 @@ func (x *MetricsSnapshot) GetDiskIo() *DiskIOData {
 func (x *MetricsSnapshot) GetCpu() *CPUSchedData {
 	if x != nil {
 		return x.Cpu
+	}
+	return nil
+}
+
+func (x *MetricsSnapshot) GetMem() *MemData {
+	if x != nil {
+		return x.Mem
 	}
 	return nil
 }
@@ -420,6 +428,225 @@ func (x *ProcessSchedData) GetLatencyBuckets() map[string]int64 {
 	return nil
 }
 
+// MemData 封装一个聚合周期内的内存压力指标：每个进程的直接回收延迟统计，
+// 以及每个进程的页分配计数。
+type MemData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Reclaim       []*ProcessReclaimData  `protobuf:"bytes,1,rep,name=reclaim,proto3" json:"reclaim,omitempty"` // 直接内存回收延迟
+	Allocs        []*ProcessAllocData    `protobuf:"bytes,2,rep,name=allocs,proto3" json:"allocs,omitempty"`   // 页分配事件计数
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *MemData) Reset() {
+	*x = MemData{}
+	mi := &file_agent_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *MemData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*MemData) ProtoMessage() {}
+
+func (x *MemData) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use MemData.ProtoReflect.Descriptor instead.
+func (*MemData) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *MemData) GetReclaim() []*ProcessReclaimData {
+	if x != nil {
+		return x.Reclaim
+	}
+	return nil
+}
+
+func (x *MemData) GetAllocs() []*ProcessAllocData {
+	if x != nil {
+		return x.Allocs
+	}
+	return nil
+}
+
+// ProcessReclaimData 描述单个进程在聚合窗口内的直接回收延迟统计。
+// 直接回收 = 进程分配内存时内存不足，内核同步回收页(可能触发写回)。
+type ProcessReclaimData struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Pid            int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"` // TGID(进程 id)
+	Comm           string                 `protobuf:"bytes,2,opt,name=comm,proto3" json:"comm,omitempty"`
+	TotalReclaims  int64                  `protobuf:"varint,3,opt,name=total_reclaims,json=totalReclaims,proto3" json:"total_reclaims,omitempty"`                                                                              // 窗口内实测的回收样本数(非全量)
+	P50LatencyUs   float64                `protobuf:"fixed64,4,opt,name=p50_latency_us,json=p50LatencyUs,proto3" json:"p50_latency_us,omitempty"`                                                                              // 中位数回收延迟，微秒
+	P99LatencyUs   float64                `protobuf:"fixed64,5,opt,name=p99_latency_us,json=p99LatencyUs,proto3" json:"p99_latency_us,omitempty"`                                                                              // P99 回收延迟，微秒
+	AvgLatencyUs   float64                `protobuf:"fixed64,6,opt,name=avg_latency_us,json=avgLatencyUs,proto3" json:"avg_latency_us,omitempty"`                                                                              // 平均回收延迟，微秒
+	MaxLatencyUs   float64                `protobuf:"fixed64,7,opt,name=max_latency_us,json=maxLatencyUs,proto3" json:"max_latency_us,omitempty"`                                                                              // 最大回收延迟，微秒
+	LatencyBuckets map[string]int64       `protobuf:"bytes,8,rep,name=latency_buckets,json=latencyBuckets,proto3" json:"latency_buckets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // 回收延迟分桶，如 {"0-1ms": 5, "1-10ms": 2, "10-100ms": 1, "100ms-1s": 0, ">1s": 0}
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ProcessReclaimData) Reset() {
+	*x = ProcessReclaimData{}
+	mi := &file_agent_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessReclaimData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessReclaimData) ProtoMessage() {}
+
+func (x *ProcessReclaimData) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessReclaimData.ProtoReflect.Descriptor instead.
+func (*ProcessReclaimData) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *ProcessReclaimData) GetPid() int32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetComm() string {
+	if x != nil {
+		return x.Comm
+	}
+	return ""
+}
+
+func (x *ProcessReclaimData) GetTotalReclaims() int64 {
+	if x != nil {
+		return x.TotalReclaims
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetP50LatencyUs() float64 {
+	if x != nil {
+		return x.P50LatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetP99LatencyUs() float64 {
+	if x != nil {
+		return x.P99LatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetAvgLatencyUs() float64 {
+	if x != nil {
+		return x.AvgLatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetMaxLatencyUs() float64 {
+	if x != nil {
+		return x.MaxLatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessReclaimData) GetLatencyBuckets() map[string]int64 {
+	if x != nil {
+		return x.LatencyBuckets
+	}
+	return nil
+}
+
+// ProcessAllocData 描述单个进程在聚合窗口内的页分配次数。
+// 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
+// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+type ProcessAllocData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Pid           int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"` // TGID(进程 id)
+	Comm          string                 `protobuf:"bytes,2,opt,name=comm,proto3" json:"comm,omitempty"`
+	AllocCount    int64                  `protobuf:"varint,3,opt,name=alloc_count,json=allocCount,proto3" json:"alloc_count,omitempty"` // 窗口内页分配次数
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ProcessAllocData) Reset() {
+	*x = ProcessAllocData{}
+	mi := &file_agent_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessAllocData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessAllocData) ProtoMessage() {}
+
+func (x *ProcessAllocData) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessAllocData.ProtoReflect.Descriptor instead.
+func (*ProcessAllocData) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *ProcessAllocData) GetPid() int32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *ProcessAllocData) GetComm() string {
+	if x != nil {
+		return x.Comm
+	}
+	return ""
+}
+
+func (x *ProcessAllocData) GetAllocCount() int64 {
+	if x != nil {
+		return x.AllocCount
+	}
+	return 0
+}
+
 var File_agent_proto protoreflect.FileDescriptor
 
 const file_agent_proto_rawDesc = "" +
@@ -427,12 +654,13 @@ const file_agent_proto_rawDesc = "" +
 	"\vagent.proto\x12\x05agent\"0\n" +
 	"\rStreamRequest\x12\x1f\n" +
 	"\vinterval_ms\x18\x01 \x01(\x05R\n" +
-	"intervalMs\"\x90\x01\n" +
+	"intervalMs\"\xb2\x01\n" +
 	"\x0fMetricsSnapshot\x12*\n" +
 	"\x11timestamp_unix_ns\x18\x01 \x01(\x03R\x0ftimestampUnixNs\x12*\n" +
 	"\adisk_io\x18\n" +
 	" \x01(\v2\x11.agent.DiskIODataR\x06diskIo\x12%\n" +
-	"\x03cpu\x18\v \x01(\v2\x13.agent.CPUSchedDataR\x03cpu\"@\n" +
+	"\x03cpu\x18\v \x01(\v2\x13.agent.CPUSchedDataR\x03cpu\x12 \n" +
+	"\x03mem\x18\f \x01(\v2\x0e.agent.MemDataR\x03mem\"@\n" +
 	"\n" +
 	"DiskIOData\x122\n" +
 	"\tprocesses\x18\x01 \x03(\v2\x14.agent.ProcessIODataR\tprocesses\"\x89\x03\n" +
@@ -461,7 +689,27 @@ const file_agent_proto_rawDesc = "" +
 	"\x0flatency_buckets\x18\b \x03(\v2+.agent.ProcessSchedData.LatencyBucketsEntryR\x0elatencyBuckets\x1aA\n" +
 	"\x13LatencyBucketsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x012J\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"o\n" +
+	"\aMemData\x123\n" +
+	"\areclaim\x18\x01 \x03(\v2\x19.agent.ProcessReclaimDataR\areclaim\x12/\n" +
+	"\x06allocs\x18\x02 \x03(\v2\x17.agent.ProcessAllocDataR\x06allocs\"\x94\x03\n" +
+	"\x12ProcessReclaimData\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
+	"\x04comm\x18\x02 \x01(\tR\x04comm\x12%\n" +
+	"\x0etotal_reclaims\x18\x03 \x01(\x03R\rtotalReclaims\x12$\n" +
+	"\x0ep50_latency_us\x18\x04 \x01(\x01R\fp50LatencyUs\x12$\n" +
+	"\x0ep99_latency_us\x18\x05 \x01(\x01R\fp99LatencyUs\x12$\n" +
+	"\x0eavg_latency_us\x18\x06 \x01(\x01R\favgLatencyUs\x12$\n" +
+	"\x0emax_latency_us\x18\a \x01(\x01R\fmaxLatencyUs\x12V\n" +
+	"\x0flatency_buckets\x18\b \x03(\v2-.agent.ProcessReclaimData.LatencyBucketsEntryR\x0elatencyBuckets\x1aA\n" +
+	"\x13LatencyBucketsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"Y\n" +
+	"\x10ProcessAllocData\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
+	"\x04comm\x18\x02 \x01(\tR\x04comm\x12\x1f\n" +
+	"\valloc_count\x18\x03 \x01(\x03R\n" +
+	"allocCount2J\n" +
 	"\aMetrics\x12?\n" +
 	"\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x16.agent.MetricsSnapshot0\x01B.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3"
 
@@ -477,31 +725,39 @@ func file_agent_proto_rawDescGZIP() []byte {
 	return file_agent_proto_rawDescData
 }
 
-var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
+var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
 var file_agent_proto_goTypes = []any{
-	(*StreamRequest)(nil),    // 0: agent.StreamRequest
-	(*MetricsSnapshot)(nil),  // 1: agent.MetricsSnapshot
-	(*DiskIOData)(nil),       // 2: agent.DiskIOData
-	(*ProcessIOData)(nil),    // 3: agent.ProcessIOData
-	(*CPUSchedData)(nil),     // 4: agent.CPUSchedData
-	(*ProcessSchedData)(nil), // 5: agent.ProcessSchedData
-	nil,                      // 6: agent.ProcessIOData.LatencyBucketsEntry
-	nil,                      // 7: agent.ProcessSchedData.LatencyBucketsEntry
+	(*StreamRequest)(nil),      // 0: agent.StreamRequest
+	(*MetricsSnapshot)(nil),    // 1: agent.MetricsSnapshot
+	(*DiskIOData)(nil),         // 2: agent.DiskIOData
+	(*ProcessIOData)(nil),      // 3: agent.ProcessIOData
+	(*CPUSchedData)(nil),       // 4: agent.CPUSchedData
+	(*ProcessSchedData)(nil),   // 5: agent.ProcessSchedData
+	(*MemData)(nil),            // 6: agent.MemData
+	(*ProcessReclaimData)(nil), // 7: agent.ProcessReclaimData
+	(*ProcessAllocData)(nil),   // 8: agent.ProcessAllocData
+	nil,                        // 9: agent.ProcessIOData.LatencyBucketsEntry
+	nil,                        // 10: agent.ProcessSchedData.LatencyBucketsEntry
+	nil,                        // 11: agent.ProcessReclaimData.LatencyBucketsEntry
 }
 var file_agent_proto_depIdxs = []int32{
-	2, // 0: agent.MetricsSnapshot.disk_io:type_name -> agent.DiskIOData
-	4, // 1: agent.MetricsSnapshot.cpu:type_name -> agent.CPUSchedData
-	3, // 2: agent.DiskIOData.processes:type_name -> agent.ProcessIOData
-	6, // 3: agent.ProcessIOData.latency_buckets:type_name -> agent.ProcessIOData.LatencyBucketsEntry
-	5, // 4: agent.CPUSchedData.processes:type_name -> agent.ProcessSchedData
-	7, // 5: agent.ProcessSchedData.latency_buckets:type_name -> agent.ProcessSchedData.LatencyBucketsEntry
-	0, // 6: agent.Metrics.StreamMetrics:input_type -> agent.StreamRequest
-	1, // 7: agent.Metrics.StreamMetrics:output_type -> agent.MetricsSnapshot
-	7, // [7:8] is the sub-list for method output_type
-	6, // [6:7] is the sub-list for method input_type
-	6, // [6:6] is the sub-list for extension type_name
-	6, // [6:6] is the sub-list for extension extendee
-	0, // [0:6] is the sub-list for field type_name
+	2,  // 0: agent.MetricsSnapshot.disk_io:type_name -> agent.DiskIOData
+	4,  // 1: agent.MetricsSnapshot.cpu:type_name -> agent.CPUSchedData
+	6,  // 2: agent.MetricsSnapshot.mem:type_name -> agent.MemData
+	3,  // 3: agent.DiskIOData.processes:type_name -> agent.ProcessIOData
+	9,  // 4: agent.ProcessIOData.latency_buckets:type_name -> agent.ProcessIOData.LatencyBucketsEntry
+	5,  // 5: agent.CPUSchedData.processes:type_name -> agent.ProcessSchedData
+	10, // 6: agent.ProcessSchedData.latency_buckets:type_name -> agent.ProcessSchedData.LatencyBucketsEntry
+	7,  // 7: agent.MemData.reclaim:type_name -> agent.ProcessReclaimData
+	8,  // 8: agent.MemData.allocs:type_name -> agent.ProcessAllocData
+	11, // 9: agent.ProcessReclaimData.latency_buckets:type_name -> agent.ProcessReclaimData.LatencyBucketsEntry
+	0,  // 10: agent.Metrics.StreamMetrics:input_type -> agent.StreamRequest
+	1,  // 11: agent.Metrics.StreamMetrics:output_type -> agent.MetricsSnapshot
+	11, // [11:12] is the sub-list for method output_type
+	10, // [10:11] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_agent_proto_init() }
@@ -515,7 +771,7 @@ func file_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_proto_rawDesc), len(file_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   8,
+			NumMessages:   12,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

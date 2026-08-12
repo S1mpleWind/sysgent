@@ -31,6 +31,17 @@ var schedBucketThresholds = []bucketThreshold{
 	{">5ms", -1}, // -1 means unlimited
 }
 
+// memBucketThresholds are the direct-reclaim latency buckets in microseconds.
+// Reclaim happens at ms scale: a healthy system rarely reclaims at all, so
+// any samples landing in the >100ms bucket signal deep reclaim / writeback.
+var memBucketThresholds = []bucketThreshold{
+	{"0-1ms", 1000},
+	{"1-10ms", 10000},
+	{"10-100ms", 100000},
+	{"100ms-1s", 1000000},
+	{">1s", -1}, // -1 means unlimited
+}
+
 // IOLatencyStats holds computed statistics for a single process.
 type IOLatencyStats struct {
 	PID           int32
@@ -110,4 +121,10 @@ func ComputeBuckets(latencies []float64) map[string]int64 {
 // for the given latencies (microseconds).
 func ComputeSchedBuckets(latencies []float64) map[string]int64 {
 	return computeBuckets(latencies, schedBucketThresholds)
+}
+
+// ComputeMemBuckets returns the direct-reclaim latency bucket histogram for
+// the given latencies (microseconds).
+func ComputeMemBuckets(latencies []float64) map[string]int64 {
+	return computeBuckets(latencies, memBucketThresholds)
 }

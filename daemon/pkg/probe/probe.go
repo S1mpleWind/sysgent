@@ -53,6 +53,15 @@ type Probe interface {
 	NewReader(eventsMap *ebpf.Map, bufferSize int) (*perf.Reader, error)
 }
 
+// CounterProbe is an optional extension for probes that accumulate counters
+// in-kernel (e.g. memory page-allocation counts) instead of emitting every
+// event through the perf ring. The daemon calls AggregateCounters once per
+// aggregation tick — regardless of whether the perf ring produced any events —
+// and merges the returned message into the MetricsSnapshot.
+type CounterProbe interface {
+	AggregateCounters() proto.Message
+}
+
 // DefaultPerfBufferSize is a reasonable ring-buffer size for most probes.
 // Override per-probe if the event rate is expected to be very high.
 const DefaultPerfBufferSize = 4096 * 4096 // 16 MiB per CPU
