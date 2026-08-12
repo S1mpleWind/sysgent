@@ -37,6 +37,21 @@ struct mem_event_t {
 
 _Static_assert(sizeof(struct mem_event_t) == 32, "mem_event_t must be 32 bytes");
 
+/* net_event_t is serialized via perf_event_array (raw bytes), same packed
+ * convention as sched/mem_event_t. The daemon's tcpconn.Probe.Parse reads it
+ * at fixed offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm.
+ * pid/comm are captured at the SYN_SENT transition (where current task IS the
+ * process that called connect()); at ESTABLISHED the SYN-ACK is processed in
+ * softirq/bottom-half context where current task may not be the connector.    */
+struct net_event_t {
+    unsigned int pid;               /* offset 0, size 4  — connecting process TGID */
+    unsigned int cpu;               /* offset 4, size 4  */
+    unsigned long long latency_ns;  /* offset 8, size 8  — SYN_SENT→ESTABLISHED  */
+    char comm[16];                  /* offset 16, size 16 */
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct net_event_t) == 32, "net_event_t must be 32 bytes");
+
 /* alloc_count_t is the VALUE of the alloc_counts map (not sent via perf ring).
  * The eBPF probe accumulates page-allocation counts in-kernel and the daemon
  * reads the map each aggregation tick, decoding raw bytes at fixed offsets
