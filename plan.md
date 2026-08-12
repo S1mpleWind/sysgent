@@ -39,8 +39,8 @@
 ```
 磁盘 IO 延迟    ← Phase 1 (block_rq_issue / block_rq_complete)
 CPU 调度延迟    ← Phase 2 (sched_switch / sched_wakeup)
-内存分配延迟    ← Phase 3 (kmem:mm_page_alloc)
-网络延迟       ← Phase 4 (net:net_dev_xmit / netif_receive_skb)
+内存压力       ← Phase 3 (mm_vmscan_direct_reclaim_begin/end + kmem:mm_page_alloc)
+网络延迟       ← Phase 4 (sock:inet_sock_set_state，TCP 建连延迟)
 文件系统操作    ← Phase 4+ (ext4/ext4_* / f2fs/f2fs_*)
 锁竞争         ← Phase 5 (lock:lock_acquire / lock_release)
 系统调用频率    ← Phase 5+ (raw_syscalls:sys_enter / sys_exit)
@@ -131,12 +131,12 @@ Python Agent (维护 60s 上下文)
 ```
 
 ### 总体路线
-- **Phase 1:** IO 维度验证闭环（感知 → 聚合 → 诊断）
-- Phase 2: 加入 CPU 调度延迟探针，区分 CPU-bound vs IO-bound
-- Phase 3: 加入内存探针，诊断 OOM 和内存泄漏
-- Phase 4: 加入网络探针，定位网络瓶颈
+- **Phase 1:** IO 维度验证闭环（感知 → 聚合 → 诊断）✅
+- **Phase 2:** 加入 CPU 调度延迟探针，区分 CPU-bound vs IO-bound ✅
+- **Phase 3:** 加入内存探针（直接回收延迟 + 页分配计数），诊断 OOM 和内存泄漏 ✅
+- Phase 4: 加入网络探针（TCP 建连延迟），定位网络瓶颈
 - Phase 5: Agent 动态生成 eBPF 探针代码
-- **GPU 训练监视轨道（G1-G4，横切）:** 以训练系统为目标的多维监视，NVML + eBPF uprobe + DCGM（详见第十节）
+- **GPU 训练监视轨道（G1-G4，横切）:** 以训练系统为目标的多维监视，NVML + eBPF uprobe + DCGM（详见第十一节）
 
 ---
 
@@ -853,7 +853,38 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 
 ---
 
-## 十、GPU 训练系统监视（横切轨道 G1-G4）
+## 十、Phase 3 落地状态（内存压力探针）
+
+**Phase 3 已完成**，闭环为：mm_vmscan_direct_reclaim_begin/end + kmem/mm_page_alloc 探针 → daemon 聚合（perf 路径 + 内核计数 map 路径）→ gRPC `mem` 维度 → Agent `query_mem_pressure` 工具 → CPU-bound / IO-bound / 内存受限诊断。
+
+### 10.1 关键实现
+
+- **eBPF 探针** `ebpf/probes/mem_alloc.c`：三条 tracepoint 程序（手动布局，无 vmlinux.h）。
+  - 直接回收延迟：`mm_vmscan_direct_reclaim_begin` 按 TGID 记 `reclaim_starts` 时间戳，`end` 计算耗时经 `reclaim_events` PERF_EVENT_ARRAY 输出 `mem_event_t`（32 字节，布局同 sched_event_t）。
+  - 页分配计数：`kmem/mm_page_alloc` 在内核 `alloc_counts` HASH map（TGID → {count, comm}）就地累加 —— **不经 perf ring**，因为页分配频率极高（繁忙系统每秒百万级）会冲爆环形缓冲。daemon 每 tick 迭代读出后清零。
+- **CounterProbe 可选接口** `daemon/pkg/probe/probe.go`：`AggregateCounters() proto.Message`。探针把计数聚合在内核（如页分配）而非每个事件推 perf ring 时实现此接口；daemon 每个聚合 tick 调用（与 perf 事件无关，计数始终流通）。这是首个「一探针双数据路径」的维度。
+- **Metrics**：新增 ms 级内存回收桶（`0-1ms / 1-10ms / 10-100ms / 100ms-1s / >1s`），`ComputeMemBuckets`。
+- **proto**：`MetricsSnapshot` 新增 `MemData mem = 12`（`reclaim`：TGID 分组回收延迟统计 + 分桶；`allocs`：TGID 分组页分配计数）。
+- **Go 探针包** `daemon/pkg/memalloc`：实现 `probe.Probe`（perf 路径）与 `probe.CounterProbe`（map 路径）；`AggregateCounters` 迭代 `alloc_counts` 时**先收集后删除**（cilium/ebpf 文档明确 hash map 迭代中删 key 不安全），迭代中断则跳过本窗口计数。
+- **Agent**：新增 `query_mem_pressure` 工具 + `get_formatted_mem()` 格式化（回收延迟表 + 分配计数表）；系统提示词加入内存维度方法论（高回收延迟 + 高分配率 → 内存压力/OOM 风险；回收 >100ms → 深度回收/写回；持续高分配率 → 疑似泄漏）。
+
+### 10.2 设计取舍
+
+- **计数走 map 不走 perf ring**：页分配事件频率远超 IO/sched，全推 perf ring 必然丢样本。内核就地累加 + 每 tick 读后清零，牺牲一点实时精度换不爆缓冲；`alloc_count` 文档注明为近似值。
+- **非原子读改写**：`alloc_counts` 的 `count++` 是多核并发下的非原子读改写，可能略低估 —— 诊断量级可接受，已在 proto 注释与提示词注明。
+- **回收延迟罕见**：健康系统无直接回收 → reclaim 表为空，这本身就是「内存健康」信号（提示词已要求不要误报）；分配计数表始终有数据，保证 mem 维度任何时候都可观测。
+- **多线程同 TGID 并发回收**：`reclaim_starts` 按 TGID 键控，同进程多线程并发直接回收会互相覆盖时间戳（与 runqlat 同类近似），可接受。
+
+### 10.3 后续方向
+
+1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）
+2. 统一 proto 支持多探针类型（oneof）
+3. 网络探针（Phase 4）：TCP 建连延迟（`sock:inet_sock_set_state`，SYN_SENT→ESTABLISHED，per-process connect RTT），字段 13 预留
+4. 更完善的错误处理和重连机制
+
+---
+
+## 十一、GPU 训练系统监视（横切轨道 G1-G4）
 
 > 独立于 Phase 2-5 的横切轨道。以「GPU 训练系统」为整体目标，一次性横跨 GPU / 数据管线 / 磁盘 IO 三个维度。
 

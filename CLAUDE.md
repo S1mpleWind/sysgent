@@ -13,13 +13,18 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```
 Kernel block tracepoints (block_rq_issue / block_rq_complete)
   + sched tracepoints (sched_wakeup / sched_switch)
+  + vmscan direct-reclaim pair (mm_vmscan_direct_reclaim_begin / end)
+  + kmem/mm_page_alloc (single event)
     → block_io.c pairs issue/complete in BPF_HASH, sends io_event_t (36 B: pid+sector+latency_ns+comm)
     → cpu_sched.c times wakeup→run queueing in BPF_HASH, sends sched_event_t (32 B: pid+cpu+latency_ns+comm)
-    → Go daemon reads raw events per probe, groups by PID (IO) / TID (CPU)
-    → Metrics package computes P50/P99/avg/max + latency bucket histograms (IO + sched granularity)
-    → gRPC server pushes MetricsSnapshot (disk_io + cpu, ~1s intervals, server-side streaming)
+    → mem_alloc.c times direct reclaim in BPF_HASH, sends mem_event_t (32 B: pid+cpu+latency_ns+comm)
+      AND accumulates page-allocation counts in-kernel (alloc_counts HASH: pid→{count, comm})
+    → Go daemon reads raw events per probe, groups by PID (IO/TGID, mem/TGID) / TID (CPU);
+      each tick also drains alloc_counts (CounterProbe path) into the same MemData
+    → Metrics package computes P50/P99/avg/max + latency bucket histograms (IO + sched + mem granularity)
+    → gRPC server pushes MetricsSnapshot (disk_io + cpu + mem, ~1s intervals, server-side streaming)
     → Python IOMetricsSubscriber receives and maintains 60s sliding window
-    → LLM (OpenAI-compatible) calls query_io_latency_histogram / query_cpu_sched_latency tools
+    → LLM (OpenAI-compatible) calls query_io_latency_histogram / query_cpu_sched_latency / query_mem_pressure tools
     → User receives natural-language diagnosis in Chinese
 ```
 
@@ -30,22 +35,24 @@ Three layers, each in its own directory:
 ### 1. `ebpf/` — Kernel Probes (C, compiled with clang)
 - `probes/block_io.c`: Two BPF programs attached to `block_rq_issue` and `block_rq_complete` tracepoints. The `start_times` map (10240-entry `BPF_MAP_TYPE_HASH`) tracks in-flight I/Os keyed by `(dev << 32) | sector` so sectors don't collide across block devices; output goes through the `io_events` `BPF_MAP_TYPE_PERF_EVENT_ARRAY`.
 - `probes/cpu_sched.c`: Two BPF programs attached to `sched_wakeup` and `sched_switch` tracepoints. Times wakeup→run queueing delay (like BCC runqlat) via the `wakeup_times` map keyed by TID; output through the `sched_events` `BPF_MAP_TYPE_PERF_EVENT_ARRAY`.
-- `headers/common.h`: Shared packed structs `io_event_t` (36 bytes) and `sched_event_t` (32 bytes).
+- `probes/mem_alloc.c`: Three BPF programs — `mm_vmscan_direct_reclaim_begin/end` time direct-reclaim duration via the `reclaim_starts` map keyed by TGID (output through the `reclaim_events` `BPF_MAP_TYPE_PERF_EVENT_ARRAY`), and `mm_page_alloc` accumulates per-process page-allocation counts in-kernel in the `alloc_counts` HASH map (key TGID → `alloc_count_t`). The counts are drained by the daemon each tick (see `CounterProbe`) rather than pushed through the perf ring — kmem/mm_page_alloc fires on every allocation and would flood a ring.
+- `headers/common.h`: Shared packed structs `io_event_t` (36 bytes), `sched_event_t` (32 bytes), `mem_event_t` (32 bytes), and the map-value `alloc_count_t` (24 bytes: count + comm).
 - `headers/bpf_helpers.h`: Minimal vendored subset of libbpf's `bpf_helpers.h` (SEC macro, `__uint`/`__type`, ~8 BPF helper decls) — avoids a libbpf-dev dependency; only clang + linux-libc-dev needed.
 - Manually defined tracepoint context layout (no vmlinux.h).
 
 ### 2. `daemon/` — Aggregator & gRPC Server (Go)
 - `cmd/main.go`: Entrypoint. Loads eBPF → attaches tracepoints → opens perf reader → starts gRPC server. Three goroutines: perf event reader, 1s aggregation ticker, gRPC stream handler. Takes positional args `[grpc_port] [ebpf_obj_path]` (defaults `:50051`, `ebpf/probes/block_io.o`). Enables gRPC reflection, so `grpcurl` can inspect the service. `StreamMetrics` pushes a snapshot every client-requested `interval_ms` (default 1s), sending an empty snapshot when there are no events rather than blocking. A `probeRunner` list (one per dimension) drives load/read/aggregate; aggregate results are routed to `MetricsSnapshot` by Go type.
 - `pkg/loader/loader.go`: Loads/unloads eBPF .o via `cilium/ebpf`, checks BTF availability, and **attaches every `SEC("tracepoint/...")` program via `link.Tracepoint`** — without this the perf ring stays empty. Map resolution is left to the caller via `EventsMapName()`; the loader does not hardcode map names.
-- `pkg/diskio/` + `pkg/cpusched/`: two `probe.Probe` implementations (load/parse/aggregate per dimension).
-- `pkg/metrics/histogram.go`: `ComputePercentiles` (nearest-rank) plus spec-driven `computeBuckets` with IO (`ComputeBuckets`, 5 buckets) and sched (`ComputeSchedBuckets`, sub-ms buckets) threshold sets.
-- `api/agent.proto`: gRPC service definition. `Metrics.StreamMetrics` returns server-streaming `MetricsSnapshot` with optional `disk_io` and `cpu` dimensions (per-process/per-thread P50/P99/avg/max + latency_buckets map).
+- `pkg/diskio/` + `pkg/cpusched/` + `pkg/memalloc/`: three `probe.Probe` implementations (load/parse/aggregate per dimension). `memalloc.Probe` additionally satisfies `probe.CounterProbe` (drains its in-kernel allocation counters each tick).
+- `pkg/probe/probe.go`: the `Probe` interface plus the optional `CounterProbe` extension (`AggregateCounters() proto.Message`) for probes that accumulate counts in-kernel instead of pushing every event through the perf ring.
+- `pkg/metrics/histogram.go`: `ComputePercentiles` (nearest-rank) plus spec-driven `computeBuckets` with IO (`ComputeBuckets`, 5 buckets), sched (`ComputeSchedBuckets`, sub-ms buckets) and mem (`ComputeMemBuckets`, ms-scale reclaim buckets) threshold sets.
+- `api/agent.proto`: gRPC service definition. `Metrics.StreamMetrics` returns server-streaming `MetricsSnapshot` with optional `disk_io`, `cpu` and `mem` dimensions (per-process/per-thread P50/P99/avg/max + latency_buckets map; `mem` also carries per-process page-allocation counts).
 
 ### 3. `agent/` — LLM Diagnostic Agent (Python)
 - `main.py`: Interactive REPL. Loads system prompt, starts gRPC subscriber, enters tool-calling loop (max 3 rounds per user query) against an OpenAI-compatible LLM. Reads `.env` from the repo root. REPL commands: `exit`, `reset` (clear history), `status` (daemon link state). Set `DEBUG=1` to trace LLM tool-call requests. Env vars: `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `LLM_MODEL`, `DAEMON_ADDR`.
-- `grpc_client/subscriber.py`: `IOMetricsSubscriber` — connects to daemon via gRPC, auto-reconnects on loss, maintains 60s deque history. Exposes `get_formatted_histogram()` (IO) and `get_formatted_sched_latency()` (CPU).
-- `tools/io_tools.py` + `tools/cpu_tools.py`: OpenAI function-calling schemas for `query_io_latency_histogram` and `query_cpu_sched_latency`.
-- `prompts/system_prompt.txt`: Chinese system prompt positioning SysGent as a Linux kernel performance diagnostic expert (CPU-bound vs IO-bound methodology).
+- `grpc_client/subscriber.py`: `IOMetricsSubscriber` — connects to daemon via gRPC, auto-reconnects on loss, maintains 60s deque history. Exposes `get_formatted_histogram()` (IO), `get_formatted_sched_latency()` (CPU) and `get_formatted_mem()` (memory pressure: reclaim latency + alloc counts).
+- `tools/io_tools.py` + `tools/cpu_tools.py` + `tools/mem_tools.py`: OpenAI function-calling schemas for `query_io_latency_histogram`, `query_cpu_sched_latency` and `query_mem_pressure`.
+- `prompts/system_prompt.txt`: Chinese system prompt positioning SysGent as a Linux kernel performance diagnostic expert (CPU-bound vs IO-bound vs memory-constrained methodology).
 
 ## Key Commands
 
@@ -92,14 +99,15 @@ go test ./daemon/pkg/metrics/ -run TestComputePercentiles_Empty -v
 
 ## Important Design Constraints
 
-- **eBPF struct layout**: `io_event_t` is packed (36 bytes; offsets [0:4] PID, [4:12] sector, [12:20] latency_ns, [20:36] comm) and `sched_event_t` is packed (32 bytes; offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm). Go probes read raw bytes at fixed offsets — changing a C struct requires updating the matching Go binary parsing in lockstep.
+- **eBPF struct layout**: `io_event_t` is packed (36 bytes; offsets [0:4] PID, [4:12] sector, [12:20] latency_ns, [20:36] comm), `sched_event_t` is packed (32 bytes; offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm), and `mem_event_t` is packed (32 bytes; same offsets as `sched_event_t`). Go probes read raw bytes at fixed offsets — changing a C struct requires updating the matching Go binary parsing in lockstep. The `alloc_counts` map-value struct `alloc_count_t` (24 bytes: [0:8] count, [8:24] comm) is mirrored by `memalloc.allocCountValue`; the daemon decodes it via map iteration, not the perf ring.
 - **Tracepoint attachment**: `ebpf.NewCollection` loads programs but never attaches them. `loader.Load` attaches every `SEC("tracepoint/<group>/<name>")` program via `link.Tracepoint` and returns the links; `loader.Unload` closes links before the collection. Probe `Unload` methods delegate to `loader.Unload` so links are never leaked.
 - **Units chain**: eBPF stores nanoseconds → Go converts to microseconds → proto/gRPC uses microseconds. Keep the chain consistent when adding new fields.
-- **Latency buckets**: IO buckets are `"0-1ms"`, `"1-5ms"`, `"5-20ms"`, `"20-100ms"`, `">100ms"`; sched buckets are `"0-50us"`, `"50-200us"`, `"200us-1ms"`, `"1-5ms"`, `">5ms"`. Thresholds in microseconds; each set has a `-1` catch-all last.
+- **Latency buckets**: IO buckets are `"0-1ms"`, `"1-5ms"`, `"5-20ms"`, `"20-100ms"`, `">100ms"`; sched buckets are `"0-50us"`, `"50-200us"`, `"200us-1ms"`, `"1-5ms"`, `">5ms"`; mem buckets are `"0-1ms"`, `"1-10ms"`, `"10-100ms"`, `"100ms-1s"`, `">1s"`. Thresholds in microseconds; each set has a `-1` catch-all last.
 - **gRPC streaming**: `StreamMetrics` uses server-side streaming. The Python subscriber auto-reconnects with exponential backoff (2s→30s max).
-- **Map-name coupling**: `main.go` resolves each probe's events map via `coll.Maps[r.Probe.EventsMapName()]` — renaming a map in the C probe requires a matching change in that probe package's `eventsMapName` constant. The loader itself hardcodes no map name.
+- **Map-name coupling**: `main.go` resolves each probe's events map via `coll.Maps[r.Probe.EventsMapName()]` — renaming a map in the C probe requires a matching change in that probe package's `eventsMapName` constant. The loader itself hardcodes no map name. `memalloc` also resolves its counter map (`alloc_counts`) from the stored collection inside `AggregateCounters`, coupled to `countersMapName`.
+- **CounterProbe path**: probes that aggregate counts in-kernel (e.g. memory page allocations — kmem/mm_page_alloc is far too hot for the perf ring) implement `probe.CounterProbe`; the daemon calls `AggregateCounters()` every tick (independent of perf events) and merges the result into the snapshot by Go type. Both the perf path and the counter path may populate the same `MemData` — `main.go` merges sub-fields rather than overwriting.
 - **Generated stubs are committed**: `daemon/api/gen/*.pb.go` and `agent/grpc_client/*_pb2*.py` are checked in. `make proto` regenerates them and post-processes the output (moves the nested Go package dir into place; `scripts/fix_proto_imports.py` rewrites the Python imports to absolute). `make clean` deletes them.
-- **Phase model**: Phase 1 = block I/O; Phase 2 = CPU scheduling latency. Future phases add memory, network probes. Adding a new probe type requires: eBPF C probe → Go probe package (Probe interface) → extended proto → Agent tool + prompt.
+- **Phase model**: Phase 1 = block I/O; Phase 2 = CPU scheduling latency; Phase 3 = memory pressure (direct-reclaim latency + page-allocation counts). Future phases add network probes. Adding a new probe type requires: eBPF C probe → Go probe package (Probe interface, plus CounterProbe if it accumulates in-kernel counts) → extended proto → Agent tool + prompt.
 
 ## Naming
 
@@ -110,7 +118,7 @@ go test ./daemon/pkg/metrics/ -run TestComputePercentiles_Empty -v
 
 ## Current Phase Status
 
-Phase 1 (block I/O) and Phase 2 (CPU scheduling latency) are complete. Both probes flow end-to-end: eBPF → daemon (with tracepoint attachment) → gRPC → Python agent, and the agent can distinguish CPU-bound vs IO-bound. Next phase priorities:
+Phase 1 (block I/O), Phase 2 (CPU scheduling latency) and Phase 3 (memory pressure) are complete. All three probes flow end-to-end: eBPF → daemon (with tracepoint attachment) → gRPC → Python agent, and the agent can distinguish CPU-bound vs IO-bound vs memory-constrained. The memory probe is the first to carry two data paths — direct-reclaim latency through the perf ring and page-allocation counts drained from an in-kernel map via the `CounterProbe` extension. Next phase priorities:
 1. Active anomaly alerting (daemon → agent push without user query)
 2. Proto `oneof` for multiple probe types
-3. Memory probe (`Phase 3`, field 12 reserved in MetricsSnapshot)
+3. Network probe (`Phase 4`: TCP connect latency via `sock:inet_sock_set_state`, SYN_SENT→ESTABLISHED; field 13 reserved)
