@@ -72,6 +72,7 @@ type MetricsSnapshot struct {
 	DiskIo        *DiskIOData   `protobuf:"bytes,10,opt,name=disk_io,json=diskIo,proto3" json:"disk_io,omitempty"`
 	Cpu           *CPUSchedData `protobuf:"bytes,11,opt,name=cpu,proto3" json:"cpu,omitempty"` // Phase 2: CPU 调度延迟
 	Mem           *MemData      `protobuf:"bytes,12,opt,name=mem,proto3" json:"mem,omitempty"` // Phase 3: 内存压力(直接回收延迟 + 页分配计数)
+	Net           *NetData      `protobuf:"bytes,13,opt,name=net,proto3" json:"net,omitempty"` // Phase 4: TCP 建连延迟
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -130,6 +131,13 @@ func (x *MetricsSnapshot) GetCpu() *CPUSchedData {
 func (x *MetricsSnapshot) GetMem() *MemData {
 	if x != nil {
 		return x.Mem
+	}
+	return nil
+}
+
+func (x *MetricsSnapshot) GetNet() *NetData {
+	if x != nil {
+		return x.Net
 	}
 	return nil
 }
@@ -647,6 +655,154 @@ func (x *ProcessAllocData) GetAllocCount() int64 {
 	return 0
 }
 
+// NetData 封装一个聚合周期内所有进程的 TCP 建连延迟指标。
+// 建连延迟 = SYN 发出(进入 SYN_SENT)到建连完成(ESTABLISHED)的握手耗时。
+// 仅统计成功建连；失败连接不计(探针只做 map 清理)。
+type NetData struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Connects      []*ProcessNetConnect   `protobuf:"bytes,1,rep,name=connects,proto3" json:"connects,omitempty"` // 成功建连延迟(per-process)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NetData) Reset() {
+	*x = NetData{}
+	mi := &file_agent_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NetData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NetData) ProtoMessage() {}
+
+func (x *NetData) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NetData.ProtoReflect.Descriptor instead.
+func (*NetData) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *NetData) GetConnects() []*ProcessNetConnect {
+	if x != nil {
+		return x.Connects
+	}
+	return nil
+}
+
+// ProcessNetConnect 描述单个进程在聚合窗口内的 TCP 建连延迟统计。
+type ProcessNetConnect struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Pid            int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"` // TGID(进程 id)
+	Comm           string                 `protobuf:"bytes,2,opt,name=comm,proto3" json:"comm,omitempty"`
+	TotalConnects  int64                  `protobuf:"varint,3,opt,name=total_connects,json=totalConnects,proto3" json:"total_connects,omitempty"`                                                                              // 窗口内实测的建连样本数(非全量)
+	P50LatencyUs   float64                `protobuf:"fixed64,4,opt,name=p50_latency_us,json=p50LatencyUs,proto3" json:"p50_latency_us,omitempty"`                                                                              // 中位数建连延迟，微秒
+	P99LatencyUs   float64                `protobuf:"fixed64,5,opt,name=p99_latency_us,json=p99LatencyUs,proto3" json:"p99_latency_us,omitempty"`                                                                              // P99 建连延迟，微秒
+	AvgLatencyUs   float64                `protobuf:"fixed64,6,opt,name=avg_latency_us,json=avgLatencyUs,proto3" json:"avg_latency_us,omitempty"`                                                                              // 平均建连延迟，微秒
+	MaxLatencyUs   float64                `protobuf:"fixed64,7,opt,name=max_latency_us,json=maxLatencyUs,proto3" json:"max_latency_us,omitempty"`                                                                              // 最大建连延迟，微秒
+	LatencyBuckets map[string]int64       `protobuf:"bytes,8,rep,name=latency_buckets,json=latencyBuckets,proto3" json:"latency_buckets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ProcessNetConnect) Reset() {
+	*x = ProcessNetConnect{}
+	mi := &file_agent_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ProcessNetConnect) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ProcessNetConnect) ProtoMessage() {}
+
+func (x *ProcessNetConnect) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ProcessNetConnect.ProtoReflect.Descriptor instead.
+func (*ProcessNetConnect) Descriptor() ([]byte, []int) {
+	return file_agent_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ProcessNetConnect) GetPid() int32 {
+	if x != nil {
+		return x.Pid
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetComm() string {
+	if x != nil {
+		return x.Comm
+	}
+	return ""
+}
+
+func (x *ProcessNetConnect) GetTotalConnects() int64 {
+	if x != nil {
+		return x.TotalConnects
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetP50LatencyUs() float64 {
+	if x != nil {
+		return x.P50LatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetP99LatencyUs() float64 {
+	if x != nil {
+		return x.P99LatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetAvgLatencyUs() float64 {
+	if x != nil {
+		return x.AvgLatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetMaxLatencyUs() float64 {
+	if x != nil {
+		return x.MaxLatencyUs
+	}
+	return 0
+}
+
+func (x *ProcessNetConnect) GetLatencyBuckets() map[string]int64 {
+	if x != nil {
+		return x.LatencyBuckets
+	}
+	return nil
+}
+
 var File_agent_proto protoreflect.FileDescriptor
 
 const file_agent_proto_rawDesc = "" +
@@ -654,13 +810,14 @@ const file_agent_proto_rawDesc = "" +
 	"\vagent.proto\x12\x05agent\"0\n" +
 	"\rStreamRequest\x12\x1f\n" +
 	"\vinterval_ms\x18\x01 \x01(\x05R\n" +
-	"intervalMs\"\xb2\x01\n" +
+	"intervalMs\"\xd4\x01\n" +
 	"\x0fMetricsSnapshot\x12*\n" +
 	"\x11timestamp_unix_ns\x18\x01 \x01(\x03R\x0ftimestampUnixNs\x12*\n" +
 	"\adisk_io\x18\n" +
 	" \x01(\v2\x11.agent.DiskIODataR\x06diskIo\x12%\n" +
 	"\x03cpu\x18\v \x01(\v2\x13.agent.CPUSchedDataR\x03cpu\x12 \n" +
-	"\x03mem\x18\f \x01(\v2\x0e.agent.MemDataR\x03mem\"@\n" +
+	"\x03mem\x18\f \x01(\v2\x0e.agent.MemDataR\x03mem\x12 \n" +
+	"\x03net\x18\r \x01(\v2\x0e.agent.NetDataR\x03net\"@\n" +
 	"\n" +
 	"DiskIOData\x122\n" +
 	"\tprocesses\x18\x01 \x03(\v2\x14.agent.ProcessIODataR\tprocesses\"\x89\x03\n" +
@@ -709,7 +866,21 @@ const file_agent_proto_rawDesc = "" +
 	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
 	"\x04comm\x18\x02 \x01(\tR\x04comm\x12\x1f\n" +
 	"\valloc_count\x18\x03 \x01(\x03R\n" +
-	"allocCount2J\n" +
+	"allocCount\"?\n" +
+	"\aNetData\x124\n" +
+	"\bconnects\x18\x01 \x03(\v2\x18.agent.ProcessNetConnectR\bconnects\"\x92\x03\n" +
+	"\x11ProcessNetConnect\x12\x10\n" +
+	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
+	"\x04comm\x18\x02 \x01(\tR\x04comm\x12%\n" +
+	"\x0etotal_connects\x18\x03 \x01(\x03R\rtotalConnects\x12$\n" +
+	"\x0ep50_latency_us\x18\x04 \x01(\x01R\fp50LatencyUs\x12$\n" +
+	"\x0ep99_latency_us\x18\x05 \x01(\x01R\fp99LatencyUs\x12$\n" +
+	"\x0eavg_latency_us\x18\x06 \x01(\x01R\favgLatencyUs\x12$\n" +
+	"\x0emax_latency_us\x18\a \x01(\x01R\fmaxLatencyUs\x12U\n" +
+	"\x0flatency_buckets\x18\b \x03(\v2,.agent.ProcessNetConnect.LatencyBucketsEntryR\x0elatencyBuckets\x1aA\n" +
+	"\x13LatencyBucketsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x012J\n" +
 	"\aMetrics\x12?\n" +
 	"\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x16.agent.MetricsSnapshot0\x01B.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3"
 
@@ -725,7 +896,7 @@ func file_agent_proto_rawDescGZIP() []byte {
 	return file_agent_proto_rawDescData
 }
 
-var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 12)
+var file_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_agent_proto_goTypes = []any{
 	(*StreamRequest)(nil),      // 0: agent.StreamRequest
 	(*MetricsSnapshot)(nil),    // 1: agent.MetricsSnapshot
@@ -736,28 +907,34 @@ var file_agent_proto_goTypes = []any{
 	(*MemData)(nil),            // 6: agent.MemData
 	(*ProcessReclaimData)(nil), // 7: agent.ProcessReclaimData
 	(*ProcessAllocData)(nil),   // 8: agent.ProcessAllocData
-	nil,                        // 9: agent.ProcessIOData.LatencyBucketsEntry
-	nil,                        // 10: agent.ProcessSchedData.LatencyBucketsEntry
-	nil,                        // 11: agent.ProcessReclaimData.LatencyBucketsEntry
+	(*NetData)(nil),            // 9: agent.NetData
+	(*ProcessNetConnect)(nil),  // 10: agent.ProcessNetConnect
+	nil,                        // 11: agent.ProcessIOData.LatencyBucketsEntry
+	nil,                        // 12: agent.ProcessSchedData.LatencyBucketsEntry
+	nil,                        // 13: agent.ProcessReclaimData.LatencyBucketsEntry
+	nil,                        // 14: agent.ProcessNetConnect.LatencyBucketsEntry
 }
 var file_agent_proto_depIdxs = []int32{
 	2,  // 0: agent.MetricsSnapshot.disk_io:type_name -> agent.DiskIOData
 	4,  // 1: agent.MetricsSnapshot.cpu:type_name -> agent.CPUSchedData
 	6,  // 2: agent.MetricsSnapshot.mem:type_name -> agent.MemData
-	3,  // 3: agent.DiskIOData.processes:type_name -> agent.ProcessIOData
-	9,  // 4: agent.ProcessIOData.latency_buckets:type_name -> agent.ProcessIOData.LatencyBucketsEntry
-	5,  // 5: agent.CPUSchedData.processes:type_name -> agent.ProcessSchedData
-	10, // 6: agent.ProcessSchedData.latency_buckets:type_name -> agent.ProcessSchedData.LatencyBucketsEntry
-	7,  // 7: agent.MemData.reclaim:type_name -> agent.ProcessReclaimData
-	8,  // 8: agent.MemData.allocs:type_name -> agent.ProcessAllocData
-	11, // 9: agent.ProcessReclaimData.latency_buckets:type_name -> agent.ProcessReclaimData.LatencyBucketsEntry
-	0,  // 10: agent.Metrics.StreamMetrics:input_type -> agent.StreamRequest
-	1,  // 11: agent.Metrics.StreamMetrics:output_type -> agent.MetricsSnapshot
-	11, // [11:12] is the sub-list for method output_type
-	10, // [10:11] is the sub-list for method input_type
-	10, // [10:10] is the sub-list for extension type_name
-	10, // [10:10] is the sub-list for extension extendee
-	0,  // [0:10] is the sub-list for field type_name
+	9,  // 3: agent.MetricsSnapshot.net:type_name -> agent.NetData
+	3,  // 4: agent.DiskIOData.processes:type_name -> agent.ProcessIOData
+	11, // 5: agent.ProcessIOData.latency_buckets:type_name -> agent.ProcessIOData.LatencyBucketsEntry
+	5,  // 6: agent.CPUSchedData.processes:type_name -> agent.ProcessSchedData
+	12, // 7: agent.ProcessSchedData.latency_buckets:type_name -> agent.ProcessSchedData.LatencyBucketsEntry
+	7,  // 8: agent.MemData.reclaim:type_name -> agent.ProcessReclaimData
+	8,  // 9: agent.MemData.allocs:type_name -> agent.ProcessAllocData
+	13, // 10: agent.ProcessReclaimData.latency_buckets:type_name -> agent.ProcessReclaimData.LatencyBucketsEntry
+	10, // 11: agent.NetData.connects:type_name -> agent.ProcessNetConnect
+	14, // 12: agent.ProcessNetConnect.latency_buckets:type_name -> agent.ProcessNetConnect.LatencyBucketsEntry
+	0,  // 13: agent.Metrics.StreamMetrics:input_type -> agent.StreamRequest
+	1,  // 14: agent.Metrics.StreamMetrics:output_type -> agent.MetricsSnapshot
+	14, // [14:15] is the sub-list for method output_type
+	13, // [13:14] is the sub-list for method input_type
+	13, // [13:13] is the sub-list for extension type_name
+	13, // [13:13] is the sub-list for extension extendee
+	0,  // [0:13] is the sub-list for field type_name
 }
 
 func init() { file_agent_proto_init() }
@@ -771,7 +948,7 @@ func file_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_proto_rawDesc), len(file_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   12,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

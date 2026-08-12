@@ -255,3 +255,66 @@ func TestComputeMemBuckets_Boundary(t *testing.T) {
 		t.Errorf("10-100ms expected 1, got %d", b["10-100ms"])
 	}
 }
+
+// ---------- ComputeNetBuckets ----------
+
+func TestComputeNetBuckets_Empty(t *testing.T) {
+	b := metrics.ComputeNetBuckets(nil)
+	expectedBuckets := 5
+	if len(b) != expectedBuckets {
+		t.Fatalf("expected %d buckets, got %d", expectedBuckets, len(b))
+	}
+	for name, count := range b {
+		if count != 0 {
+			t.Fatalf("bucket %s should be 0, got %d", name, count)
+		}
+	}
+}
+
+func TestComputeNetBuckets_AllRanges(t *testing.T) {
+	vals := []float64{
+		500,    // 0-1ms
+		2000,   // 1-5ms
+		10000,  // 5-20ms
+		50000,  // 20-100ms
+		200000, // >100ms
+	}
+	b := metrics.ComputeNetBuckets(vals)
+
+	if b["0-1ms"] != 1 {
+		t.Errorf("0-1ms expected 1, got %d", b["0-1ms"])
+	}
+	if b["1-5ms"] != 1 {
+		t.Errorf("1-5ms expected 1, got %d", b["1-5ms"])
+	}
+	if b["5-20ms"] != 1 {
+		t.Errorf("5-20ms expected 1, got %d", b["5-20ms"])
+	}
+	if b["20-100ms"] != 1 {
+		t.Errorf("20-100ms expected 1, got %d", b["20-100ms"])
+	}
+	if b[">100ms"] != 1 {
+		t.Errorf(">100ms expected 1, got %d", b[">100ms"])
+	}
+}
+
+func TestComputeNetBuckets_Boundary(t *testing.T) {
+	vals := []float64{
+		0,     // 0-1ms
+		1000,  // 0-1ms (exact boundary, <= 1000)
+		1001,  // 1-5ms
+		5000,  // 1-5ms (exact boundary)
+		5001,  // 5-20ms
+	}
+	b := metrics.ComputeNetBuckets(vals)
+
+	if b["0-1ms"] != 2 {
+		t.Errorf("0-1ms expected 2, got %d", b["0-1ms"])
+	}
+	if b["1-5ms"] != 2 {
+		t.Errorf("1-5ms expected 2, got %d", b["1-5ms"])
+	}
+	if b["5-20ms"] != 1 {
+		t.Errorf("5-20ms expected 1, got %d", b["5-20ms"])
+	}
+}

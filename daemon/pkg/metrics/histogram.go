@@ -42,6 +42,18 @@ var memBucketThresholds = []bucketThreshold{
 	{">1s", -1}, // -1 means unlimited
 }
 
+// netBucketThresholds are the TCP connect-latency buckets in microseconds.
+// Connect latency is handshake/RTT scale (ms), so the thresholds mirror the
+// I/O set: everything < 1ms (loopback / LAN) is healthy, > 100ms signals
+// network RTT / packet loss.
+var netBucketThresholds = []bucketThreshold{
+	{"0-1ms", 1000},
+	{"1-5ms", 5000},
+	{"5-20ms", 20000},
+	{"20-100ms", 100000},
+	{">100ms", -1}, // -1 means unlimited
+}
+
 // IOLatencyStats holds computed statistics for a single process.
 type IOLatencyStats struct {
 	PID           int32
@@ -127,4 +139,10 @@ func ComputeSchedBuckets(latencies []float64) map[string]int64 {
 // the given latencies (microseconds).
 func ComputeMemBuckets(latencies []float64) map[string]int64 {
 	return computeBuckets(latencies, memBucketThresholds)
+}
+
+// ComputeNetBuckets returns the TCP connect-latency bucket histogram for the
+// given latencies (microseconds).
+func ComputeNetBuckets(latencies []float64) map[string]int64 {
+	return computeBuckets(latencies, netBucketThresholds)
 }

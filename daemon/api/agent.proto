@@ -24,6 +24,7 @@ message MetricsSnapshot {
   DiskIOData  disk_io = 10;
   CPUSchedData cpu     = 11;  // Phase 2: CPU 调度延迟
   MemData     mem     = 12;  // Phase 3: 内存压力(直接回收延迟 + 页分配计数)
+  NetData     net     = 13;  // Phase 4: TCP 建连延迟
 }
 
 // ── IO 维度 ──────────────────────────────────────────────────────────────────
@@ -104,4 +105,28 @@ message ProcessAllocData {
   int32 pid = 1;                    // TGID(进程 id)
   string comm = 2;
   int64 alloc_count = 3;            // 窗口内页分配次数
+}
+
+// ── 网络维度 ─────────────────────────────────────────────────────────────────
+
+// NetData 封装一个聚合周期内所有进程的 TCP 建连延迟指标。
+// 建连延迟 = SYN 发出(进入 SYN_SENT)到建连完成(ESTABLISHED)的握手耗时。
+// 仅统计成功建连；失败连接不计(探针只做 map 清理)。
+message NetData {
+  repeated ProcessNetConnect connects = 1;  // 成功建连延迟(per-process)
+}
+
+// ProcessNetConnect 描述单个进程在聚合窗口内的 TCP 建连延迟统计。
+message ProcessNetConnect {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 total_connects = 3;         // 窗口内实测的建连样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数建连延迟，微秒
+  double p99_latency_us = 5;        // P99 建连延迟，微秒
+  double avg_latency_us = 6;        // 平均建连延迟，微秒
+  double max_latency_us = 7;        // 最大建连延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/memalloc"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/probe"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/tcpconn"
 )
 
 // ── Constants ─────────────────────────────────────────────────────────────────
@@ -159,6 +160,7 @@ func main() {
 		{Probe: diskio.NewProbe()},
 		{Probe: cpusched.NewProbe()},
 		{Probe: memalloc.NewProbe()},
+		{Probe: tcpconn.NewProbe()},
 	}
 
 	// ── Load each probe's eBPF object ─────────────────────────────────────
@@ -272,6 +274,10 @@ func main() {
 						snap.Mem.Reclaim = append(snap.Mem.Reclaim, m.Reclaim...)
 						snap.Mem.Allocs = append(snap.Mem.Allocs, m.Allocs...)
 					}
+				case *pb.NetData:
+					// TCP connect latency flows only through the perf ring
+					// (no counter map), so plain assignment is enough.
+					snap.Net = m
 				default:
 					log.Printf("[%s] unknown aggregate type %T, skipping",
 						r.Probe.Name(), msg)
