@@ -3,16 +3,21 @@ package loader
 import (
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/features"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 )
 
-// LoadResult holds the loaded eBPF collection and map references.
+// LoadResult holds the loaded eBPF collection and its tracepoint links.
+// The events (PERF_EVENT_ARRAY) map is resolved by the caller via the
+// probe's EventsMapName() — the loader deliberately does not hardcode any
+// map name, so one loader serves every probe type.
 type LoadResult struct {
 	Collection *ebpf.Collection
-	Events     *ebpf.Map // perf_event_array map
+	Links      []link.Link // attached tracepoint links, closed on Unload
 }
 
 // Load loads the eBPF program from the specified .o file path.
@@ -30,17 +35,11 @@ func Load(objPath string) (*LoadResult, error) {
 		return nil, fmt.Errorf("kernel BPF tracepoint support check failed: %w", err)
 	}
 
-	// Verify BTF is available — required for CO-RE
-	if err := features.HaveProgramType(ebpf.Kprobe); err == nil {
-		// BTF is implicitly checked via HaveProgramType on newer kernels;
-		// verify the vmlinux BTF file exists as a safety net.
-		for _, p := range []string{
-			"/sys/kernel/btf/vmlinux",
-		} {
-			if _, err := os.Stat(p); err != nil {
-				return nil, fmt.Errorf("BTF not available at %s (CO-RE requires kernel built with CONFIG_DEBUG_INFO_BTF=y): %w", p, err)
-			}
-		}
+	// Verify BTF is available — required for CO-RE. Checked unconditionally
+	// (not gated behind HaveProgramType) because a kernel that loads the
+	// tracepoint programs may still lack the BTF info CO-RE needs.
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		return nil, fmt.Errorf("BTF not available at /sys/kernel/btf/vmlinux (CO-RE requires kernel built with CONFIG_DEBUG_INFO_BTF=y): %w", err)
 	}
 
 	// Open the eBPF object file
@@ -58,23 +57,66 @@ func Load(objPath string) (*LoadResult, error) {
 		return nil, fmt.Errorf("load eBPF collection: %w", err)
 	}
 
-	// Get reference to the perf event array map
-	events := coll.Maps["io_events"]
-	if events == nil {
+	// Attach tracepoint programs so the kernel actually invokes them.
+	// ebpf.NewCollection loads but never attaches; without this the perf
+	// readers would stay empty forever.
+	links, err := attachTracepoints(coll, spec)
+	if err != nil {
 		coll.Close()
-		return nil, fmt.Errorf("io_events map not found in eBPF object")
+		return nil, err
 	}
 
 	return &LoadResult{
 		Collection: coll,
-		Events:     events,
+		Links:      links,
 	}, nil
 }
 
-// Unload safely unloads an eBPF collection.
+// attachTracepoints attaches every SEC("tracepoint/<group>/<name>") program in
+// the spec to its kernel tracepoint and returns the resulting links.
+func attachTracepoints(coll *ebpf.Collection, spec *ebpf.CollectionSpec) ([]link.Link, error) {
+	var links []link.Link
+	for _, prog := range spec.Programs {
+		rest, ok := strings.CutPrefix(prog.SectionName, "tracepoint/")
+		if !ok {
+			continue // not a tracepoint program (e.g. license section is skipped)
+		}
+		group, name, ok := strings.Cut(rest, "/")
+		if !ok {
+			closeLinks(links)
+			return nil, fmt.Errorf("invalid tracepoint section %q", prog.SectionName)
+		}
+		attached, ok := coll.Programs[prog.Name]
+		if !ok {
+			closeLinks(links)
+			return nil, fmt.Errorf("program %q not found in loaded collection", prog.Name)
+		}
+
+		l, err := link.Tracepoint(group, name, attached, nil)
+		if err != nil {
+			closeLinks(links)
+			return nil, fmt.Errorf("attach tracepoint %s/%s: %w", group, name, err)
+		}
+		links = append(links, l)
+	}
+	return links, nil
+}
+
+// closeLinks detaches any tracepoint links already attached before a later
+// step failed, so a partial attach never leaks kernel resources.
+func closeLinks(links []link.Link) {
+	for _, l := range links {
+		l.Close()
+	}
+}
+
+// Unload safely detaches tracepoints and unloads an eBPF collection.
 func Unload(result *LoadResult) {
 	if result == nil || result.Collection == nil {
 		return
+	}
+	for _, l := range result.Links {
+		l.Close()
 	}
 	result.Collection.Close()
 }

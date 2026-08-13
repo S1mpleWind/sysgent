@@ -39,14 +39,17 @@
 ```
 磁盘 IO 延迟    ← Phase 1 (block_rq_issue / block_rq_complete)
 CPU 调度延迟    ← Phase 2 (sched_switch / sched_wakeup)
-内存分配延迟    ← Phase 3 (kmem:mm_page_alloc)
-网络延迟       ← Phase 4 (net:net_dev_xmit / netif_receive_skb)
+内存压力       ← Phase 3 (mm_vmscan_direct_reclaim_begin/end + kmem:mm_page_alloc)
+网络延迟       ← Phase 4 ✅ (sock:inet_sock_set_state，TCP 建连延迟)
 文件系统操作    ← Phase 4+ (ext4/ext4_* / f2fs/f2fs_*)
 锁竞争         ← Phase 5 (lock:lock_acquire / lock_release)
 系统调用频率    ← Phase 5+ (raw_syscalls:sys_enter / sys_exit)
+GPU 利用率/显存 ← GPU 轨道 G1 (NVML/go-nvml —— 非 eBPF)
+GPU 数据管线    ← GPU 轨道 G2 (eBPF uprobe on libcuda/libcudart)
+GPU 多卡通信    ← GPU 轨道 G3 (DCGM / dcgm-exporter)
 ```
 
-所有探针同时运行，持续输出结构化事件流。
+所有探针同时运行，持续输出结构化事件流。GPU 维度由「NVML/DCGM 采样 + eBPF uprobe」混合采集，与 eBPF 探针汇入同一条 gRPC 全景流。
 
 ### 协议层（gRPC 统一数据流）
 
@@ -128,11 +131,12 @@ Python Agent (维护 60s 上下文)
 ```
 
 ### 总体路线
-- **Phase 1:** IO 维度验证闭环（感知 → 聚合 → 诊断）
-- Phase 2: 加入 CPU 调度延迟探针，区分 CPU-bound vs IO-bound
-- Phase 3: 加入内存探针，诊断 OOM 和内存泄漏
-- Phase 4: 加入网络探针，定位网络瓶颈
+- **Phase 1:** IO 维度验证闭环（感知 → 聚合 → 诊断）✅
+- **Phase 2:** 加入 CPU 调度延迟探针，区分 CPU-bound vs IO-bound ✅
+- **Phase 3:** 加入内存探针（直接回收延迟 + 页分配计数），诊断 OOM 和内存泄漏 ✅
+- **Phase 4:** 加入网络探针（TCP 建连延迟），定位网络瓶颈 ✅
 - Phase 5: Agent 动态生成 eBPF 探针代码
+- **GPU 训练监视轨道（G1-G4，横切）:** 以训练系统为目标的多维监视，NVML + eBPF uprobe + DCGM（详见第十三节）
 
 ---
 
@@ -821,12 +825,228 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 
 ---
 
-## 九、Phase 2 展望（参考）
+## 九、Phase 2 落地状态（CPU 调度探针）
 
-Phase 1 完成后，Phase 2 的方向：
+**Phase 2 已完成**，闭环为：sched_wakeup / sched_switch 探针 → daemon 聚合 → gRPC `cpu` 维度 → Agent `query_cpu_sched_latency` 工具 → CPU-bound vs IO-bound 诊断。
 
-1. 添加 CPU 调度延迟探针 (`sched_switch` / `sched_wakeup`)
-2. Agent 支持多个探针的数据融合
-3. Agent 主动异常检测推送模式
-4. 统一 proto 支持多探针类型
-5. 更完善的错误处理和重连机制
+### 9.1 关键实现
+
+- **eBPF 探针** `ebpf/probes/cpu_sched.c`：手动 tracepoint 布局（无 vmlinux.h），`wakeup_times` HASH map 按 TID 记录唤醒时间戳，sched_switch 时计算唤醒→运行排队延迟并经 `sched_events` PERF_EVENT_ARRAY 输出；`sched_event_t` 打包 32 字节（pid+cpu+latency_ns+comm）。
+- **挂载缺陷修复**（Phase 1 遗留 bug）：`ebpf.NewCollection` 只加载不挂载，此前 perf ring 永远为空。`daemon/pkg/loader` 现在解析每个 `SEC("tracepoint/<group>/<name>")` 并用 `link.Tracepoint` 挂载；`Unload` 先关 link 再关 collection。
+- **Metrics** `daemon/pkg/metrics`：重构为 spec 驱动，新增亚毫秒级 sched 桶（`0-50us / 50-200us / 200us-1ms / 1-5ms / >5ms`），`ComputeSchedBuckets`。
+- **proto**：`MetricsSnapshot` 新增 `CPUSchedData cpu = 11`（`ProcessSchedData`：TID 分组 + total_wakeups + P50/P99/avg/max + 桶）。
+- **Go 探针包** `daemon/pkg/cpusched`：实现 `probe.Probe` 接口（Parse/Aggregate/NewReader）。
+- **Agent**：新增 `query_cpu_sched_latency` 工具 + `get_formatted_sched_latency()` 格式化；系统提示词加入 CPU 维度方法论（高唤醒延迟+多可运行线程→CPU 饱和；高 IO 延迟+低唤醒延迟→IO-bound）。
+
+### 9.2 设计取舍
+
+- **TID vs TGID**：CPU 维度按线程分组（多线程进程出现多行），与 IO 的进程分组不同。
+- **单点采样**：`total_wakeups` 是实测样本数而非全量唤醒（sched_wakeup_new 不覆盖、可能丢样本），只作活跃度参考。
+- **vendored bpf_helpers.h**：最小化 helper 子集打进 `ebpf/headers/`，`make build-ebpf` 只需 clang + linux-libc-dev，免 libbpf-dev。
+- **工具链**：clang、protoc（Ubuntu 22.04 = 3.12.4）、protoc-gen-go、protoc-gen-go-grpc、uv venv。
+
+### 9.3 后续方向
+
+1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）
+2. 统一 proto 支持多探针类型（oneof）
+3. 更完善的错误处理和重连机制
+
+---
+
+## 十、Phase 3 落地状态（内存压力探针）
+
+**Phase 3 已完成**，闭环为：mm_vmscan_direct_reclaim_begin/end + kmem/mm_page_alloc 探针 → daemon 聚合（perf 路径 + 内核计数 map 路径）→ gRPC `mem` 维度 → Agent `query_mem_pressure` 工具 → CPU-bound / IO-bound / 内存受限诊断。
+
+### 10.1 关键实现
+
+- **eBPF 探针** `ebpf/probes/mem_alloc.c`：三条 tracepoint 程序（手动布局，无 vmlinux.h）。
+  - 直接回收延迟：`mm_vmscan_direct_reclaim_begin` 按 TGID 记 `reclaim_starts` 时间戳，`end` 计算耗时经 `reclaim_events` PERF_EVENT_ARRAY 输出 `mem_event_t`（32 字节，布局同 sched_event_t）。
+  - 页分配计数：`kmem/mm_page_alloc` 在内核 `alloc_counts` HASH map（TGID → {count, comm}）就地累加 —— **不经 perf ring**，因为页分配频率极高（繁忙系统每秒百万级）会冲爆环形缓冲。daemon 每 tick 迭代读出后清零。
+- **CounterProbe 可选接口** `daemon/pkg/probe/probe.go`：`AggregateCounters() proto.Message`。探针把计数聚合在内核（如页分配）而非每个事件推 perf ring 时实现此接口；daemon 每个聚合 tick 调用（与 perf 事件无关，计数始终流通）。这是首个「一探针双数据路径」的维度。
+- **Metrics**：新增 ms 级内存回收桶（`0-1ms / 1-10ms / 10-100ms / 100ms-1s / >1s`），`ComputeMemBuckets`。
+- **proto**：`MetricsSnapshot` 新增 `MemData mem = 12`（`reclaim`：TGID 分组回收延迟统计 + 分桶；`allocs`：TGID 分组页分配计数）。
+- **Go 探针包** `daemon/pkg/memalloc`：实现 `probe.Probe`（perf 路径）与 `probe.CounterProbe`（map 路径）；`AggregateCounters` 迭代 `alloc_counts` 时**先收集后删除**（cilium/ebpf 文档明确 hash map 迭代中删 key 不安全），迭代中断则跳过本窗口计数。
+- **Agent**：新增 `query_mem_pressure` 工具 + `get_formatted_mem()` 格式化（回收延迟表 + 分配计数表）；系统提示词加入内存维度方法论（高回收延迟 + 高分配率 → 内存压力/OOM 风险；回收 >100ms → 深度回收/写回；持续高分配率 → 疑似泄漏）。
+
+### 10.2 设计取舍
+
+- **计数走 map 不走 perf ring**：页分配事件频率远超 IO/sched，全推 perf ring 必然丢样本。内核就地累加 + 每 tick 读后清零，牺牲一点实时精度换不爆缓冲；`alloc_count` 文档注明为近似值。
+- **非原子读改写**：`alloc_counts` 的 `count++` 是多核并发下的非原子读改写，可能略低估 —— 诊断量级可接受，已在 proto 注释与提示词注明。
+- **回收延迟罕见**：健康系统无直接回收 → reclaim 表为空，这本身就是「内存健康」信号（提示词已要求不要误报）；分配计数表始终有数据，保证 mem 维度任何时候都可观测。
+- **多线程同 TGID 并发回收**：`reclaim_starts` 按 TGID 键控，同进程多线程并发直接回收会互相覆盖时间戳（与 runqlat 同类近似），可接受。
+
+### 10.3 后续方向
+
+1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）
+2. 统一 proto 支持多探针类型（oneof）
+3. 网络探针（Phase 4）：TCP 建连延迟（`sock:inet_sock_set_state`，SYN_SENT→ESTABLISHED，per-process connect RTT），字段 13 预留
+4. 更完善的错误处理和重连机制
+
+---
+
+## 十一、Phase 4 落地状态（网络探针 / TCP 建连延迟）
+
+**Phase 4 已完成**，闭环为：`sock:inet_sock_set_state` 探针 → daemon 聚合 → gRPC `net` 维度 → Agent `query_net_connect_latency` 工具 → CPU-bound / IO-bound / 内存受限 / **网络瓶颈**诊断。
+
+### 11.1 关键实现
+
+- **eBPF 探针** `ebpf/probes/tcp_connect.c`：单条 tracepoint 程序（手动布局，无 vmlinux.h）。`connect()` 使 socket CLOSED→SYN_SENT 时把 `{start_ns, pid, comm}` 记入 `conn_starts` HASH map（**key = skaddr/socket 指针 u64**）；SYN_SENT→ESTABLISHED 时算握手耗时（SYN 发出→建连完成 = 客户端感知的 RTT + 服务端处理），经 `tcp_events` PERF_EVENT_ARRAY 输出 `net_event_t`（32 字节，布局同 sched/mem）。SYN_SENT 离开到任何其他状态（失败/超时/取消）只删 map 项，**不统计失败连接**。
+- **软中断上下文正确性**：ESTABLISHED 事件在 softirq 处理 SYN-ACK，此刻 `bpf_get_current_pid_tgid()` 可能不是建连进程 —— 故 pid/comm 在 **SYN_SENT 时刻**（一定是调用 `connect()` 的进程）捕获存入 map value，事件携带 value 里的 pid/comm。这是本探针与前三维（全部事件态读 current）的关键差异。
+- **pid 读取**：`bpf_get_current_pid_tgid() >> 32`，不复用 `ctx->common_pid` —— mem_alloc.c 踩过的 packed 逐字节读公共头 verifier 拒绝坑（off=5 size=1）直接沿用修复后的模式。只读 ctx 事件字段（offsets ≥8），sched_switch 已验证此类读取可过 verifier。
+- **过滤**：仅 `protocol==IPPROTO_TCP(6)` 且 `family==AF_INET(2)/AF_INET6(10)`。服务端被动建连（LISTEN→SYN_RECV→ESTABLISHED）永不进 SYN_SENT，天然被 `oldstate==SYN_SENT` 过滤排除 —— 只测客户端主动建连。
+- **proto**：`MetricsSnapshot` 新增 `NetData net = 13`（`ProcessNetConnect`：TGID 分组 + total_connects + P50/P99/avg/max + 桶）。纯 perf 路径，无 CounterProbe。
+- **Metrics**：`ComputeNetBuckets`，桶镜像 IO（`0-1ms / 1-5ms / 5-20ms / 20-100ms / >100ms`）—— 建连延迟是握手/RTT 量级，毫秒尺度。
+- **Go 探针包** `daemon/pkg/tcpconn`：实现 `probe.Probe`（Load/Parse/Aggregate）。`Aggregate` 按 PID(TGID) 分组 → `*pb.NetData`；空返回 nil。
+- **Agent**：新增 `query_net_connect_latency` 工具 + `get_formatted_net()` 格式化；系统提示词加入网络维度方法论（建连延迟集中于 0-1ms → 网络健康；P99 落入 >100ms 桶 → RTT/丢包；某进程持续高建连延迟 → 目标网络慢；高建连延迟 + CPU/IO/内存均正常 → 网络瓶颈）。
+
+### 11.2 设计取舍
+
+- **仅 per-process，不读端口/地址**：探针不读 sport/dport/saddr/daddr 字段（ctx 结构仅记录布局），聚合粒度与 IO/内存一致（TGID）。无法区分同一进程连的哪个目标 —— 若某进程建连延迟高只能定位到进程，再靠外部手段（ss/抓包）细化目标。
+- **不统计失败连接**：SYN_SENT→非 ESTABLISHED 只清 map，避免误把「主动放弃」当失败；诊断盲区（connection refused / connect timeout）留待后续。
+- **skaddr 作 key**：socket 两次状态迁移上下文不同，只能靠 socket 指针配对；map 满（10240 并发连接）时新连接覆盖旧项，旧连接完成后查不到 start 直接丢弃（与 block_io 满 map 丢请求同类近似）。
+- **空闲系统 net 表为空**：无建连即无数据，这与 alloc_counts（大流常有）不同 —— 空表是正常信号，提示词已要求不要误报；验证需显式制造建连（curl / python socket）。
+
+### 11.3 后续方向
+
+1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）✅ 已由 Phase 5 落地
+2. 统一 proto 支持多探针类型（oneof）✅ 已由 Phase 5 落地
+3. 更完善的错误处理和重连机制
+4. 网络维度细化：连接失败计数 / 目标地址维度（读 dport/daddr，与 per-process 并存）
+
+---
+
+## 十二、Phase 5 落地状态（主动异常告警 + proto oneof）
+
+**Phase 5 已完成**，闭环为：daemon 每聚合 tick 用 `alerting` 检测器评估快照 → 维度「正常→异常」「异常→恢复」两个转换点主动广播中文告警 → gRPC 流改为 `ServerMessage` oneof 信封（`snapshot` | `alert`）→ Python subscriber 解包并触发 `on_alert` → 打印横幅 +（默认开启）后台自动诊断。这落地了 Phase 2/3/4 后续方向里反复出现的两个优先级：**主动告警**（daemon → agent，无需用户提问）与 **proto oneof**。
+
+### 12.1 关键实现
+
+- **proto oneof** `daemon/api/agent.proto`：`StreamMetrics` 从 `stream MetricsSnapshot` 改为 `stream ServerMessage`；`ServerMessage{ oneof payload { snapshot | alert } }`。`MetricsSnapshot` 本体不动（oneof 只在流信封上，四个维度字段 1/10/11/12/13 不变）。
+- **告警消息** `Alert`：timestamp / dimension / severity（目前只用 `warning`，字段预留升级） / recovered（true=恢复告警，无进程明细） / message（daemon 预构建中文摘要）+ `repeated AlertProcess`（pid/comm/count/p99/max，µs 单位）。
+- **检测器** `daemon/pkg/alerting/detector.go`：`Config{ThresholdUs, MinSamples}`，四维阈值 io/mem/net >100ms、cpu >5ms（sched 兜底桶）；**mem 特意取 100ms** 对应提示词"直接回收 >100ms → 深度回收"，**不是** mem 桶的 >1s 兜底（注释已写明防止后人"修"错）；MinSamples io/cpu/mem=3、net=1（建连稀疏，单次慢连接即有诊断意义）。状态机只报两个转换点，持续异常去抖。
+- **订阅者注册表** `daemon/cmd/main.go`：`metricsServer` 新增 `register/unregister/Broadcast`（buffered(16) 通道，非阻塞投递，慢消费者丢告警不阻塞 tick；register/unregister 与 Broadcast 同锁 → 无 send-on-closed 竞态）；`StreamMetrics` 重写为 select 循环（首帧立即发送 + 按 interval 推快照 + 转发告警），空快照仍包 `ServerMessage_Snapshot` 心跳（Python `HasField('snapshot')` 契约不变）。
+- **Python subscriber** `agent/grpc_client/subscriber.py`：`_receive` 用 `HasField` 分支解包 snapshot / alert；**`_history` 只存解包后的 `MetricsSnapshot`**（存 ServerMessage 会破坏 `get_formatted_net` 的 `HasField('net')` 与 `timestamp_unix_ns`）；新增 `on_alert` 回调（锁外调用）+ `format_alert` 横幅（🔔 SysGent 主动告警 + top 进程表，µs 单位）。
+- **Agent 自动诊断** `agent/main.py`：内层工具循环抽成 `run_diagnosis(query, conversation, client, model, tools, subscriber)` —— REPL 传共享 `messages`（保留多轮上下文），告警路径传新建 `[system, user]`（不污染 REPL 对话）；`handle_alert` 在 `start_streaming` **之前**注册，打印横幅后（`ALERT_AUTO_DIAGNOSE` 默认开，可关）单飞锁防告警风暴、后台线程跑自动诊断；恢复告警只打印不诊断。
+- **单测** `tests/alerting/detector_test.go`：转换 / 持续去抖 / 恢复 / MinSamples 不足 / top-3 排序 / 空快照 / 维度消失触发恢复 / `-race` 并发。
+
+### 12.2 设计取舍
+
+- **告警语义**：daemon 只负责「阈值越界」检测与中文摘要，**诊断**交给 agent 的 LLM（用户已确认"自动诊断 + 横幅"）。告警是推送事件，不写入 60s 历史窗口，避免污染统计。
+- **去抖**：转换点触发 = 每个异常 episode 一条告警，避免每秒刷屏；daemon 重启会重置状态，仍异常的维度会重新发一条异常告警（可接受）。
+- **阈值严格大于**（`P99 > threshold`）：对齐 `computeBuckets` 的 `lat <= Limit` 语义，兜底桶阈值恰好命中上限之外。
+- **`_history` 只存 snapshot**：oneof 解包在 subscriber 层完成，下游 formatter 无需感知信封。
+- **net MinSamples=1**：建连本就稀疏，一次 >100ms 的慢连接已够诊断信号；io/cpu/mem 需 3 样本挡单 tick 毛刺。
+
+### 12.3 后续方向
+
+1. GPU 训练监视轨道（G1-G4，见第十三节）
+2. 告警分级：critical 支持（`severity` 字段已预留）、连接失败 / 目标地址维度告警
+3. 更完善的错误处理和重连机制
+
+---
+
+## 十三、GPU 训练系统监视（横切轨道 G1-G4）
+
+> 独立于 Phase 2-5 的横切轨道。以「GPU 训练系统」为整体目标，一次性横跨 GPU / 数据管线 / 磁盘 IO 三个维度。
+
+### 10.1 核心洞察
+
+训练慢的根因大多数时候不在 GPU 芯片本身，而是**喂不饱 GPU**：
+
+```
+磁盘 I/O → CPU 预处理/数据增强 → H2D 拷贝 → GPU 计算 → NCCL 参数同步 → 下一轮
+   ↑                                                 ↑
+ 数据管线慢 → GPU 空等                    多卡同步时慢卡拖累全队 (straggler)
+```
+
+`nvidia-smi` 只告诉你「GPU 利用率 20%」，不会告诉你原因是数据管线。SysGent 现有 block IO 探针恰好覆盖数据管线的**源头**（磁盘），GPU 监视补上**剩下的半条链路**，让 LLM 能看到完整因果。
+
+### 10.2 监视维度与 NVIDIA 对接矩阵
+
+| 维度 | 指标 | NVIDIA 对接 | 采集方式 |
+|------|------|------------|---------|
+| GPU 利用率 | SM 占用、GPU/mem/enc/dec util | NVML（`github.com/NVIDIA/go-nvml`） | daemon 内 1s 周期采样 |
+| 显存 | VRAM 分配/碎片、OOM 前兆 | NVML per-process（`ProcessInfo`） | go-nvml |
+| 功耗/温度/降频 | power、temp、clock、throttle reason | NVML | go-nvml |
+| 数据管线延迟 | H2D/D2H 拷贝、kernel 启动 | eBPF uprobe on `libcuda.so`/`libcudart.so` | 新增 uprobe 探针（与 io_events 同构） |
+| 磁盘喂数据 | block IO 延迟 | 现有探针 | 已有 |
+| 多卡通信 | NVLink/PCIe 带宽、NCCL、straggler | DCGM（`dcgm-exporter`，Prometheus /metrics） | Prometheus 抓取或 DCGM 库 |
+| 健康/错误 | Xid、ECC、设备状态事件 | NVML `EventSet` / DCGM health | 事件订阅，非轮询 |
+
+### 10.3 对接架构（复用现有流水线）
+
+```
+NVML 采样器（Go, go-nvml）   eBPF uprobe（cudaMemcpy/cudaLaunchKernel）
+   │ 1s 采样，与 IO 窗口时间对齐     │ 新增事件通道（仿 io_events）
+   ▼                                ▼
+Go daemon 聚合器 ── 时间对齐 + 合并 ──→ 单条 gRPC 流（MetricsSnapshot 扩展）
+                                              ▼
+                                    Python Agent 60s 上下文窗口
+                                              ▼
+                                    LLM 诊断「训练为什么慢 / GPU 为什么没吃满」
+```
+
+**技术选型依据：**
+
+- **go-nvml**：NVIDIA 官方 cgo 绑定，运行时 `dlopen` 动态加载 `libnvidia-ml.so.1`，向后兼容任意驱动版本，无需 shell 调 `nvidia-smi`。
+- **dcgm-exporter**：官方标准做法，默认暴露 `:9400/metrics`（Prometheus 格式，`DCGM_FI_DEV_*` 指标），支持多卡/多机，NVIDIA 明确用于分布式训练 straggler 监控。daemon 可直连抓取，避免自己实现 DCGM 库对接。
+- **eBPF uprobe**：挂 `cudaMemcpyAsync` / `cuMemcpyHtoD` / `cuMemcpyDtoH` / `cudaLaunchKernel`，测数据管线逐调用延迟。单次 ~2µs 开销，可忽略。难点：CUDA 不同版本的函数符号名不同，需要多版本符号兼容。
+- **CUPTI**：深入 GPU 内部 kernel 级 profiling 用，侵入性高，按需开启，不作为常驻采集。
+
+**eBPF 的边界：** uprobe 只能看到「提交」侧（memcpy 什么时候发起、多久返回），看不到 GPU 内部线程/内存访问行为；后者需要 CUPTI 或 PTX 级方案，超出本轨道范围。
+
+### 10.4 里程碑
+
+| 里程碑 | 内容 | 验收标准 |
+|--------|------|---------|
+| **G1** | NVML 采样器 + proto 扩展（GpuSnapshot 字段） | daemon 每 1s 推送 GPU 利用率/显存/温度，单机可看 |
+| **G2** | eBPF uprobe 数据管线延迟 + 进程归因 | 能区分「H2D 拷贝慢」vs「GPU 计算慢」 |
+| **G3** | DCGM 多卡/NCCL 通信监视 | 多卡训练时能看到 straggler 卡和 all-reduce 耗时 |
+| **G4** | 训练场景关联诊断 + 专属 prompt | 问「为什么训练这么慢」，LLM 输出「GPU 空等 / 数据管线瓶颈」定位 |
+
+### 10.5 proto 扩展
+
+- 新增 `message GpuSnapshot`（per-GPU: util、mem、power、temp、throttle、per-process 占用），与 `ProcessIOData` 并行推送。
+- 多探针并存 → **proto `oneof` 从"将来"变为"必须"**：`MetricsSnapshot` 需要能同时承载 IO / CPU / GPU / 网络多类快照。
+
+### 10.6 前置条件
+
+- NVIDIA 驱动（含 `libnvidia-ml.so.1`），`nvidia-smi` 可用
+- 至少一块 NVIDIA GPU（A100/H100 或消费级 3090/4090 均可起步）
+- 多卡/NCCL 测试需 DCGM（`dcgm-exporter`）
+- uprobe 探针编译需在 CUDA 环境下验证符号名
+## 十四、Phase 6 落地状态（告警分级 + 网络细化 + 健壮性 + 测试/开发流程）
+
+在 Phase 5 全闭环基础上完成四项工作：告警分级（critical）、网络维度细化（失败计数 + 目标地址分组）、守护进程与代理的健壮性加固、测试与开发流程（Go 集成测试 + pytest + make test 目标 + README）。分支 `phase6`，共 11 个提交，全部署名 `S1mpleWind <ivonjiao@gmail.com>`。
+
+### 14.1 告警分级
+
+- `alerting.Config` 新增 `CriticalThresholdUs`（0 = 禁用）。`DefaultConfig()` 每维补临界阈值：io 100ms→1s、cpu 5ms→50ms、mem 100ms→1s、net 100ms→1s。
+- 分级语义：按 P99 最高的违规进程定级 —— `offenders[0].P99Us > CriticalThresholdUs` ⇒ `critical`，否则 `warning`；恢复告警恒为 `warning`。critical 消息前缀「⚠️ 严重：」。
+- 因为临界阈值 > 告警阈值，超临界的进程必然是排序后的第一违规者，故「任一违规进程超临界」即定级 critical（测试 `TopOffenderDecides` 固化该语义）；样本数不足的进程在定级前已被过滤，不会影响定级。
+- 阈值是产品默认值，集中在 `DefaultConfig()`，一处可调。
+
+### 14.2 网络维度细化（失败计数 + 目标地址分组）
+
+- `net_event_t` 32→40 字节：`[32:34] dport`、`[34:36] family`、`[36:40] daddr`（全部主机序）。ESTABLISHED 分支直接从 tracepoint ctx 读 `dport/family/daddr`（同一 socket 状态迁移事件），`conn_start_t`（28B，纯内核 map 值）无需扩大。
+- 失败计数走第三个 `CounterProbe` 路径（镜像 memalloc `alloc_counts`）：`conn_fail_counts` HASH map（key TGID → 24B `{count, comm}`），SYN_SENT 离开到非 ESTABLISHED 时用 conn_starts 里存的 pid/comm（softirq 上下文不能读当前任务）就地累加，daemon 每 tick 读后删。
+- Go 聚合键从 `PID` 改为 `(PID, Daddr, Dport)`：同进程连不同目标 → 多行 `ProcessNetConnect`，各带 `target_addr/family/port`。daemon ticker 对 perf 路径的 `connects` 与 counter 路径的 `failures` 做**子字段合并**（非整体覆盖），否则 counter 循环会清掉 perf 的建连行。
+- Python `get_formatted_net` 连接表新增「目标地址 / 端口」列（IPv4 用 `inet_ntoa`；family==10 标注 `[v6低32位]`），失败连接仅非空时渲染「**失败建连计数**」小节；窗口回扫取最近有数据的快照。
+
+### 14.3 健壮性
+
+- **daemon**：探针加载失败降级（`enabled=false`，不杀 daemon，其余维度照常）；`Serve` 对 `ErrServerStopped` 不再 `log.Fatalf`（优雅关闭）；`runReader` 连续读错误退避（10 次后 100ms→1s 上限）+ `maxBufferedEvents=100_000` 有界缓冲 + 节流日志；ticker/reader/handler 均 panic-recover；`grpc.NewServer` 开启 keepalive（30s/10s + enforcement 5s）释放挂死流；loader 两条提前 return 路径补关 links、BTF 检查改为无条件。
+- **agent**：LLM `create` 加 `timeout=LLM_TIMEOUT`（默认 60s，挂死端点解阻塞且单飞锁 finally 释放）；`execute_tool` 包 try/except 把错误写进 tool 结果；channel 开启 keepalive；**陈旧流 watchdog**（`_last_recv` + 20s 阈值，`_replace_channel` 锁内换 stub、锁外 close 旧 channel 解除阻塞的 iterator → 走既有重连循环）修掉「daemon 存活但停发时 `_connected` 永久为 True」；`on_alert` 回调异常隔离（不误判为流错误）；REPL 退出调 `subscriber.stop()`。
+
+### 14.4 测试与开发流程
+
+- **Go**：新 `daemon/cmd/main_test.go`（package main）—— 订阅注册表单测（非阻塞 Broadcast、unregister 后不 panic）+ bufconn 内存 gRPC 集成测试（首帧快照心跳、SetSnapshot 下一 tick 送达、Broadcast alert 送达、ctx 取消后 handler 返回并 unregister）；alerting critical 单测 6 个；tcpconn 目标分组 + `BuildFailuresProto` 单测；object_spec 同步校验 `conn_fail_counts` map 规格。`make test-go-race` 全绿。
+- **Python**：`agent/tests/` 四个 pytest 文件（formatters/tools/run_diagnosis/reconnect，27 例）+ `pytest.ini`（`pythonpath=.`）+ `agent/requirements-dev.txt`（pytest）。
+- **Makefile**：新增 `test / test-go / test-go-race / test-py / lint / cover / proto-check` 目标；`make test` 依赖 `build-ebpf` 让 object_spec 测试真正跑起来。gofmt 修掉 4 个既有测试文件的注释对齐漂移。
+- **README.md**：架构、快速开始、测试工作流、已知限制。**不加 CI**（项目决定），本地 `make test` 为唯一把关。
+
+### 14.5 遗留限制
+
+- **IPv6 目标地址仅低 32 位**：`daddr` 是 u32，IPv6 目标只能取低 32 位（已文档化：代码注释 + 提示词 + 本段）。
+- **失败计数是量级参考**：`conn_fail_count` 内核累加与 daemon 读后删并发，数值略偏低；提示词注明为窗口内实测参考。
+- **net_event_t 40B 是 C↔Go 锁步约束**：改动需同步 `common.h`、`tcpconn` 的 `rawEventSize` 与 offsets、object_spec 测试。

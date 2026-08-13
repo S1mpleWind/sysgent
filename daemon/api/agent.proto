@@ -3,28 +3,178 @@ package agent;
 
 option go_package = "github.com/S1mpleWind/sysgent/daemon/api/gen";
 
+// ── Service ──────────────────────────────────────────────────────────────────
+
 service Metrics {
-  // 服务端流式推送指标快照
-  rpc StreamMetrics(StreamRequest) returns (stream MetricsSnapshot);
+  // 服务端流式推送。每条 ServerMessage 要么是一个指标快照（包含一个或多个
+  // 探针维度的聚合数据），要么是一条主动异常告警（无需客户端提问）。
+  rpc StreamMetrics(StreamRequest) returns (stream ServerMessage);
 }
 
 message StreamRequest {
   int32 interval_ms = 1;  // 聚合推送间隔（毫秒）
 }
 
-message MetricsSnapshot {
-  int64 timestamp_unix_ns = 1;
-  repeated ProcessIOData processes = 2;
+// ── 流信封 ────────────────────────────────────────────────────────────────────
+
+// ServerMessage 是 StreamMetrics 的流元素：oneof 信封，一条流同时承载
+// 周期性快照与主动推送的异常告警。
+message ServerMessage {
+  oneof payload {
+    MetricsSnapshot snapshot = 1;  // 周期快照（心跳也是快照，只是可能为空）
+    Alert alert = 2;              // 主动异常告警
+  }
 }
 
+// Alert 是一条主动异常告警，由 daemon 在每个聚合 tick 的 Detector 产生。
+// 只在「正常→异常」「异常→恢复」两个转换点推送；持续异常去抖不重复推送。
+message Alert {
+  int64 timestamp_unix_ns = 1;
+  string dimension = 2;    // "io" | "cpu" | "mem" | "net"
+  string severity = 3;     // "warning" | "critical"（目前只用 warning，字段预留升级）
+  bool recovered = 4;      // true=恢复告警(无进程明细)；false=异常告警
+  string message = 5;      // daemon 预构建的中文摘要
+  repeated AlertProcess processes = 6;  // 按 P99 降序的 top-3 违规进程
+}
+
+// AlertProcess 描述告警中单个违规进程的指标。
+message AlertProcess {
+  int32 pid = 1;                    // TGID / TID
+  string comm = 2;
+  int64 count = 3;                  // 窗口内样本数
+  double p99_latency_us = 4;        // P99 延迟，微秒
+  double max_latency_us = 5;        // 最大延迟，微秒
+}
+
+// ── 系统全景快照 ──────────────────────────────────────────────────────────────
+
+message MetricsSnapshot {
+  int64 timestamp_unix_ns = 1;
+
+  // 各探针维度的数据。字段号 10+ 预留给不同探针类型：
+  DiskIOData  disk_io = 10;
+  CPUSchedData cpu     = 11;  // Phase 2: CPU 调度延迟
+  MemData     mem     = 12;  // Phase 3: 内存压力(直接回收延迟 + 页分配计数)
+  NetData     net     = 13;  // Phase 4: TCP 建连延迟
+}
+
+// ── IO 维度 ──────────────────────────────────────────────────────────────────
+
+// DiskIOData 封装一个聚合周期内所有进程的磁盘 IO 延迟指标。
+message DiskIOData {
+  repeated ProcessIOData processes = 1;
+}
+
+// ProcessIOData 描述单个进程在聚合窗口内的 IO 延迟统计。
 message ProcessIOData {
   int32 pid = 1;
   string comm = 2;
   int64 total_io_count = 3;
+
   double p50_latency_us = 4;    // 中位数延迟，微秒
   double p99_latency_us = 5;    // P99 延迟，微秒
   double avg_latency_us = 6;    // 平均延迟，微秒
   double max_latency_us = 7;    // 最大延迟，微秒
+
   map<string, int64> latency_buckets = 8;
   // 延迟分布分桶，如 {"0-1ms": 120, "1-5ms": 30, "5-20ms": 8, "20-100ms": 3, ">100ms": 1}
+}
+
+// ── CPU 调度维度 ──────────────────────────────────────────────────────────────
+
+// CPUSchedData 封装一个聚合周期内所有线程的调度延迟指标。
+// 调度延迟 = 任务被唤醒(sched_wakeup)到真正调度上 CPU(sched_switch)的排队时间。
+message CPUSchedData {
+  repeated ProcessSchedData processes = 1;
+}
+
+// ProcessSchedData 描述单个线程在聚合窗口内的调度延迟统计。
+// 注意按 TID(线程)分组，与 IO 维度的 TGID(进程)不同。
+message ProcessSchedData {
+  int32 pid = 1;                    // TID(线程 id)
+  string comm = 2;
+  int64 total_wakeups = 3;          // 窗口内实测的唤醒→运行样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数唤醒延迟，微秒
+  double p99_latency_us = 5;        // P99 唤醒延迟，微秒
+  double avg_latency_us = 6;        // 平均唤醒延迟，微秒
+  double max_latency_us = 7;        // 最大唤醒延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 唤醒延迟分桶，如 {"0-50us": 500, "50-200us": 80, "200us-1ms": 20, "1-5ms": 3, ">5ms": 1}
+}
+
+// ── 内存维度 ──────────────────────────────────────────────────────────────────
+
+// MemData 封装一个聚合周期内的内存压力指标：每个进程的直接回收延迟统计，
+// 以及每个进程的页分配计数。
+message MemData {
+  repeated ProcessReclaimData reclaim = 1;  // 直接内存回收延迟
+  repeated ProcessAllocData  allocs  = 2;   // 页分配事件计数
+}
+
+// ProcessReclaimData 描述单个进程在聚合窗口内的直接回收延迟统计。
+// 直接回收 = 进程分配内存时内存不足，内核同步回收页(可能触发写回)。
+message ProcessReclaimData {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 total_reclaims = 3;         // 窗口内实测的回收样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数回收延迟，微秒
+  double p99_latency_us = 5;        // P99 回收延迟，微秒
+  double avg_latency_us = 6;        // 平均回收延迟，微秒
+  double max_latency_us = 7;        // 最大回收延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 回收延迟分桶，如 {"0-1ms": 5, "1-10ms": 2, "10-100ms": 1, "100ms-1s": 0, ">1s": 0}
+}
+
+// ProcessAllocData 描述单个进程在聚合窗口内的页分配次数。
+// 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
+// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+message ProcessAllocData {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 alloc_count = 3;            // 窗口内页分配次数
+}
+
+// ── 网络维度 ─────────────────────────────────────────────────────────────────
+
+// NetData 封装一个聚合周期内的 TCP 建连指标，两条数据路径：
+//   - connects：成功建连延迟(经 perf ring)，按「进程 × 目标地址」分组；
+//   - failures：失败建连计数(经 in-kernel counter map)，按进程(TGID)累加。
+// 建连延迟 = SYN 发出(进入 SYN_SENT)到建连完成(ESTABLISHED)的握手耗时。
+// 失败连接 = SYN_SENT 离开到非 ESTABLISHED(连接被拒/超时/取消)。
+message NetData {
+  repeated ProcessNetConnect connects = 1;  // 成功建连延迟(per-process × per-target)
+  repeated ProcessNetFailure failures = 2;  // 失败建连计数(per-process)
+}
+
+// ProcessNetConnect 描述「单个进程 × 单个目标地址」在聚合窗口内的成功建连延迟统计。
+// 同一进程连接不同目标(不同 IP/端口)会拆成多行，便于定位"某进程连某目标慢"。
+message ProcessNetConnect {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 total_connects = 3;         // 窗口内实测的建连样本数(非全量)
+
+  double p50_latency_us = 4;        // 中位数建连延迟，微秒
+  double p99_latency_us = 5;        // P99 建连延迟，微秒
+  double avg_latency_us = 6;        // 平均建连延迟，微秒
+  double max_latency_us = 7;        // 最大建连延迟，微秒
+
+  map<string, int64> latency_buckets = 8;
+  // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
+
+  uint32 target_addr = 9;           // 目标 IPv4 地址，主机序；IPv6 仅取低 32 位(文档化限制)
+  uint32 target_family = 10;        // 地址族：2=AF_INET, 10=AF_INET6
+  uint32 target_port = 11;          // 目标端口，主机序
+}
+
+// ProcessNetFailure 描述单个进程在聚合窗口内的失败建连次数。
+// 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
+// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+message ProcessNetFailure {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 failed_connects = 3;        // 窗口内失败建连次数
 }
