@@ -140,14 +140,18 @@ message ProcessAllocData {
 
 // ── 网络维度 ─────────────────────────────────────────────────────────────────
 
-// NetData 封装一个聚合周期内所有进程的 TCP 建连延迟指标。
+// NetData 封装一个聚合周期内的 TCP 建连指标，两条数据路径：
+//   - connects：成功建连延迟(经 perf ring)，按「进程 × 目标地址」分组；
+//   - failures：失败建连计数(经 in-kernel counter map)，按进程(TGID)累加。
 // 建连延迟 = SYN 发出(进入 SYN_SENT)到建连完成(ESTABLISHED)的握手耗时。
-// 仅统计成功建连；失败连接不计(探针只做 map 清理)。
+// 失败连接 = SYN_SENT 离开到非 ESTABLISHED(连接被拒/超时/取消)。
 message NetData {
-  repeated ProcessNetConnect connects = 1;  // 成功建连延迟(per-process)
+  repeated ProcessNetConnect connects = 1;  // 成功建连延迟(per-process × per-target)
+  repeated ProcessNetFailure failures = 2;  // 失败建连计数(per-process)
 }
 
-// ProcessNetConnect 描述单个进程在聚合窗口内的 TCP 建连延迟统计。
+// ProcessNetConnect 描述「单个进程 × 单个目标地址」在聚合窗口内的成功建连延迟统计。
+// 同一进程连接不同目标(不同 IP/端口)会拆成多行，便于定位"某进程连某目标慢"。
 message ProcessNetConnect {
   int32 pid = 1;                    // TGID(进程 id)
   string comm = 2;
@@ -160,4 +164,17 @@ message ProcessNetConnect {
 
   map<string, int64> latency_buckets = 8;
   // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
+
+  uint32 target_addr = 9;           // 目标 IPv4 地址，主机序；IPv6 仅取低 32 位(文档化限制)
+  uint32 target_family = 10;        // 地址族：2=AF_INET, 10=AF_INET6
+  uint32 target_port = 11;          // 目标端口，主机序
+}
+
+// ProcessNetFailure 描述单个进程在聚合窗口内的失败建连次数。
+// 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
+// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+message ProcessNetFailure {
+  int32 pid = 1;                    // TGID(进程 id)
+  string comm = 2;
+  int64 failed_connects = 3;        // 窗口内失败建连次数
 }
