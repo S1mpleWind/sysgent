@@ -13,6 +13,14 @@ from agent.grpc_client import agent_pb2_grpc
 _RECONNECT_DELAY_SEC = 2.0   # delay between reconnection attempts
 _MAX_RECONNECT_DELAY = 30.0  # never wait longer than this between retries
 
+# Stale-stream watchdog. The daemon sends a snapshot every ~1s, so if nothing
+# has arrived for this long the stream is presumed dead even though the TCP
+# connection is still up (e.g. the daemon hung in its application layer). The
+# watchdog force-replaces the channel, which unblocks the receiver and re-runs
+# the reconnect loop.
+_STALE_THRESHOLD_SEC = 20.0
+_WATCHDOG_INTERVAL_SEC = 5.0
+
 
 def _format_target(proc) -> str:
     """Render a connect's target address from the host-order uint32.
@@ -35,7 +43,16 @@ class IOMetricsSubscriber:
 
     def __init__(self, server_address="localhost:50051"):
         self.server_address = server_address
-        self.channel = grpc.insecure_channel(server_address)
+        self.channel = grpc.insecure_channel(
+            server_address,
+            options=[
+                # Application-layer keepalives so the daemon's enforcement
+                # policy keeps the connection alive across idle streams.
+                ("grpc.keepalive_time_ms", 10000),
+                ("grpc.keepalive_timeout_ms", 5000),
+                ("grpc.keepalive_permit_without_calls", 1),
+            ],
+        )
         self.stub = agent_pb2_grpc.MetricsStub(self.channel)
         self._latest_snapshot = None
         self._history = deque(maxlen=60)  # 60 seconds sliding window
@@ -44,6 +61,8 @@ class IOMetricsSubscriber:
         self._lock = threading.Lock()
         self._connected = False
         self._stopped = False
+        self._last_recv = time.monotonic()  # updated on every stream message
+        self._watchdog = None
 
     def start_streaming(self):
         """Start a background thread that continuously receives data."""
@@ -62,17 +81,25 @@ class IOMetricsSubscriber:
                                 self._latest_snapshot = snapshot
                                 self._history.append(snapshot)
                                 self._connected = True
+                                self._last_recv = time.monotonic()
                         elif msg.HasField('alert'):
                             alert = msg.alert
                             with self._lock:
                                 self._alerts.append(alert)
                                 self._connected = True
+                                self._last_recv = time.monotonic()
                             backoff = _RECONNECT_DELAY_SEC  # reset on successful receive
                             # Invoke the callback outside the lock so it can
                             # call back into subscriber methods without deadlock.
+                            # The callback is isolated too: a buggy on_alert
+                            # handler must not be misread as a stream failure
+                            # and force a full reconnection.
                             callback = self.on_alert
                             if callback is not None:
-                                callback(alert)
+                                try:
+                                    callback(alert)
+                                except Exception as e:
+                                    print(f"[Subscriber] on_alert callback error: {e}", flush=True)
                             continue
                         backoff = _RECONNECT_DELAY_SEC  # reset on successful receive
                 except grpc.RpcError as e:
@@ -98,8 +125,60 @@ class IOMetricsSubscriber:
         thread = threading.Thread(target=_receive, daemon=True, name="grpc-receiver")
         thread.start()
 
+        # Stale-stream watchdog. A daemon that is alive at the TCP level but
+        # stopped sending snapshots would otherwise leave the receiver blocked
+        # in the stream generator forever, with _connected stuck True. If no
+        # message arrives for _STALE_THRESHOLD_SEC, swap the channel so the
+        # receiver errors out and reconnects.
+        def _watchdog():
+            while not self._stopped:
+                time.sleep(_WATCHDOG_INTERVAL_SEC)
+                if self._stopped:
+                    break
+                if time.monotonic() - self._last_recv > _STALE_THRESHOLD_SEC:
+                    print("[Subscriber] stream stale (no data for "
+                          f"{_STALE_THRESHOLD_SEC:.0f}s), forcing reconnect", flush=True)
+                    self._replace_channel()
+
+        self._watchdog = threading.Thread(
+            target=_watchdog, daemon=True, name="grpc-watchdog"
+        )
+        self._watchdog.start()
+
+    def _replace_channel(self):
+        """Swap the gRPC channel and stub, then close the old channel.
+
+        The stub is swapped under the lock so the receiver never reads a
+        half-replaced pair; the old channel is closed outside the lock because
+        closing it unblocks the receiver's stream iterator, which then lands in
+        the reconnect loop and reconnects with the new stub. Resets _last_recv
+        so the watchdog does not immediately fire again during the reconnect.
+        """
+        with self._lock:
+            if self._stopped:
+                return
+            new_channel = grpc.insecure_channel(
+                self.server_address,
+                options=[
+                    ("grpc.keepalive_time_ms", 10000),
+                    ("grpc.keepalive_timeout_ms", 5000),
+                    ("grpc.keepalive_permit_without_calls", 1),
+                ],
+            )
+            old_channel = self.channel
+            self.channel = new_channel
+            self.stub = agent_pb2_grpc.MetricsStub(new_channel)
+            self._connected = False
+            self._last_recv = time.monotonic()
+        old_channel.close()
+
     def stop(self):
-        """Signal the receiver thread to stop and shut down the gRPC channel."""
+        """Signal the receiver thread to stop and shut down the gRPC channel.
+
+        The watchdog exits on its own once _stopped is set; the channel close
+        unblocks the receiver's stream iterator so it observes _stopped and
+        breaks out of its loop.
+        """
         self._stopped = True
         self.channel.close()
         with self._lock:
@@ -378,4 +457,5 @@ class IOMetricsSubscriber:
     @property
     def is_connected(self) -> bool:
         """Check if the subscriber has received at least one snapshot."""
-        return self._connected
+        with self._lock:
+            return self._connected

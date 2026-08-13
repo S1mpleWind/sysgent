@@ -40,12 +40,18 @@ DEBUG = os.environ.get("DEBUG", "").lower() in ("1", "true", "yes")
 
 
 def build_openai_client() -> tuple[OpenAI, str]:
-    """Build an OpenAI client, supporting custom base URL for Ollama or proxies."""
+    """Build an OpenAI client, supporting custom base URL for Ollama or proxies.
+
+    timeout= bounds a single LLM call so a hung endpoint cannot block the REPL
+    forever (or hold the alert-diagnosis single-flight lock). Configurable via
+    LLM_TIMEOUT (seconds, default 60).
+    """
     api_key = os.environ.get("OPENAI_API_KEY", "sk-placeholder")
     base_url = os.environ.get("OPENAI_BASE_URL", None)
     model = os.environ.get("LLM_MODEL", "gpt-4o")
+    timeout = float(os.environ.get("LLM_TIMEOUT", "60"))
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    client = OpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
     return client, model
 
 
@@ -166,7 +172,14 @@ def run_diagnosis(
                 except json.JSONDecodeError:
                     arguments = {}
                 print(f"  [Agent 调用工具: {tool_name}]", flush=True)
-                result = execute_tool(tool_name, arguments, subscriber)
+                try:
+                    result = execute_tool(tool_name, arguments, subscriber)
+                except Exception as e:
+                    # Isolate tool failures: report the error back to the LLM as
+                    # a tool result (it can recover or ask the user) instead of
+                    # crashing the whole diagnosis loop.
+                    print(f"  [工具执行错误] {tool_name}: {e}", flush=True)
+                    result = f"[工具执行错误] {tool_name}: {e}"
                 conversation.append({
                     "role": "tool",
                     "tool_call_id": tool_call.id,
@@ -292,6 +305,12 @@ def main():
         # Run the tool-calling loop against the shared conversation so
         # follow-up questions keep multi-turn context.
         run_diagnosis(user_input, messages, client, model, tools, subscriber)
+
+    # Clean shutdown: stop the receiver thread and close the gRPC channel so
+    # the process exits promptly instead of lingering on a daemon connection.
+    print("\nShutting down subscriber...")
+    subscriber.stop()
+    print("Bye.")
 
 
 if __name__ == "__main__":
