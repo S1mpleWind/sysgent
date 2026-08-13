@@ -35,17 +35,11 @@ func Load(objPath string) (*LoadResult, error) {
 		return nil, fmt.Errorf("kernel BPF tracepoint support check failed: %w", err)
 	}
 
-	// Verify BTF is available — required for CO-RE
-	if err := features.HaveProgramType(ebpf.Kprobe); err == nil {
-		// BTF is implicitly checked via HaveProgramType on newer kernels;
-		// verify the vmlinux BTF file exists as a safety net.
-		for _, p := range []string{
-			"/sys/kernel/btf/vmlinux",
-		} {
-			if _, err := os.Stat(p); err != nil {
-				return nil, fmt.Errorf("BTF not available at %s (CO-RE requires kernel built with CONFIG_DEBUG_INFO_BTF=y): %w", p, err)
-			}
-		}
+	// Verify BTF is available — required for CO-RE. Checked unconditionally
+	// (not gated behind HaveProgramType) because a kernel that loads the
+	// tracepoint programs may still lack the BTF info CO-RE needs.
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		return nil, fmt.Errorf("BTF not available at /sys/kernel/btf/vmlinux (CO-RE requires kernel built with CONFIG_DEBUG_INFO_BTF=y): %w", err)
 	}
 
 	// Open the eBPF object file
@@ -89,23 +83,31 @@ func attachTracepoints(coll *ebpf.Collection, spec *ebpf.CollectionSpec) ([]link
 		}
 		group, name, ok := strings.Cut(rest, "/")
 		if !ok {
+			closeLinks(links)
 			return nil, fmt.Errorf("invalid tracepoint section %q", prog.SectionName)
 		}
 		attached, ok := coll.Programs[prog.Name]
 		if !ok {
+			closeLinks(links)
 			return nil, fmt.Errorf("program %q not found in loaded collection", prog.Name)
 		}
 
 		l, err := link.Tracepoint(group, name, attached, nil)
 		if err != nil {
-			for _, ll := range links {
-				ll.Close()
-			}
+			closeLinks(links)
 			return nil, fmt.Errorf("attach tracepoint %s/%s: %w", group, name, err)
 		}
 		links = append(links, l)
 	}
 	return links, nil
+}
+
+// closeLinks detaches any tracepoint links already attached before a later
+// step failed, so a partial attach never leaks kernel resources.
+func closeLinks(links []link.Link) {
+	for _, l := range links {
+		l.Close()
+	}
 }
 
 // Unload safely detaches tracepoints and unloads an eBPF collection.
