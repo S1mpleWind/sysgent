@@ -12,13 +12,18 @@
 // softirq/bottom-half context where the current task may not be the process
 // that called connect().
 //
-// This dimension has only the perf-ring path — the network probe has no
-// in-kernel counter map, so it does NOT implement probe.CounterProbe.
+// This dimension has TWO data paths (like memalloc):
+//   - the perf ring times successful connects (net_event_t, 40 bytes) and
+//     groups them by "process × target address" (dport/family/daddr);
+//   - an in-kernel counter map (conn_fail_counts) accumulates failed connects
+//     (SYN_SENT leaving to non-ESTABLISHED); drained each tick via
+//     probe.CounterProbe.
 package tcpconn
 
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -33,17 +38,21 @@ import (
 // ── Types ────────────────────────────────────────────────────────────────────
 
 // NetEvent matches the packed C struct net_event_t in ebpf/headers/common.h.
-// Raw-buffer layout (32 bytes): PID(4) + CPU(4) + LatencyNs(8) + Comm(16).
+// Raw-buffer layout (40 bytes): PID(4) + CPU(4) + LatencyNs(8) + Comm(16) +
+// Dport(2) + Family(2) + Daddr(4).
 type NetEvent struct {
 	PID       uint32
 	CPU       uint32
 	LatencyNs uint64
 	Comm      [16]byte
+	Dport     uint16 // target port, host order
+	Family    uint16 // 2=AF_INET, 10=AF_INET6
+	Daddr     uint32 // target IPv4, host order (IPv6: low 32 bits only)
 }
 
 const (
 	// rawEventSize must match sizeof(struct net_event_t) in common.h.
-	rawEventSize = 32
+	rawEventSize = 40
 
 	// ObjectFileName is the compiled eBPF object for the TCP probe.
 	ObjectFileName = "ebpf/probes/tcp_connect.o"
@@ -51,11 +60,29 @@ const (
 	// eventsMapName is the PERF_EVENT_ARRAY map for connect-latency events.
 	// Coupled to the C map declaration in tcp_connect.c.
 	eventsMapName = "tcp_events"
+
+	// countersMapName is the HASH map holding in-kernel failed-connect
+	// counters (TGID → conn_fail_count_t). Coupled to the C map declaration.
+	countersMapName = "conn_fail_counts"
 )
+
+// connFailCountValue mirrors struct conn_fail_count_t (24 bytes) in common.h:
+// [0:8] count, [8:24] comm.
+type connFailCountValue struct {
+	Count uint64
+	Comm  [16]byte
+}
+
+// FailEntry is one drained (key, value) pair from the conn_fail_counts map.
+type FailEntry struct {
+	Pid   uint32
+	Count uint64
+	Comm  string
+}
 
 // ── Probe ────────────────────────────────────────────────────────────────────
 
-// Probe implements probe.Probe (perf path only — no counter map).
+// Probe implements probe.Probe (perf path) and probe.CounterProbe (map path).
 type Probe struct {
 	mu         sync.Mutex
 	loadResult *loader.LoadResult
@@ -119,7 +146,7 @@ func (p *Probe) NewReader(eventsMap *ebpf.Map, bufferSize int) (*perf.Reader, er
 
 // ── Parse ────────────────────────────────────────────────────────────────────
 
-// Parse decodes a 32-byte perf raw sample into a NetEvent.
+// Parse decodes a 40-byte perf raw sample into a NetEvent.
 func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 	if len(rawSample) < rawEventSize {
 		return nil, fmt.Errorf("tcpconn: short sample: got %d bytes, want %d",
@@ -131,6 +158,9 @@ func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 	e.CPU = binary.LittleEndian.Uint32(rawSample[4:8])
 	e.LatencyNs = binary.LittleEndian.Uint64(rawSample[8:16])
 	copy(e.Comm[:], rawSample[16:32])
+	e.Dport = binary.LittleEndian.Uint16(rawSample[32:34])
+	e.Family = binary.LittleEndian.Uint16(rawSample[34:36])
+	e.Daddr = binary.LittleEndian.Uint32(rawSample[36:40])
 	return e, nil
 }
 
@@ -138,19 +168,28 @@ func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 
 // Aggregate consumes a batch of parsed NetEvents (collected over one
 // aggregation window) and returns a *pb.NetData protobuf message whose
-// Connects field is populated. Events are grouped by process TGID. Returns nil
-// when no events are present.
+// Connects field is populated. Events are grouped by "process TGID × target
+// address (daddr + dport)" — one row per (process, target), so a process
+// connecting to several hosts/ports appears once per target. Rows are sorted
+// by (pid, daddr, dport) for deterministic output. Returns nil when no events
+// are present.
 func (p *Probe) Aggregate(events []interface{}) proto.Message {
 	if len(events) == 0 {
 		return nil
 	}
 
-	// ── Group by PID ───────────────────────────────────────────────────────
-	type procEvents struct {
+	// ── Group by (PID, target) ─────────────────────────────────────────────
+	type targetKey struct {
+		pid   uint32
+		daddr uint32
+		dport uint16
+	}
+	type targetEvents struct {
 		comm      string
+		family    uint16
 		latencies []float64 // μs
 	}
-	procMap := make(map[uint32]*procEvents)
+	targetMap := make(map[targetKey]*targetEvents)
 
 	for _, raw := range events {
 		e, ok := raw.(NetEvent)
@@ -160,34 +199,113 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 		latUs := float64(e.LatencyNs) / 1000.0 // ns → μs
 		comm := DecodeComm(e.Comm)
 
-		pe, exists := procMap[e.PID]
+		key := targetKey{pid: e.PID, daddr: e.Daddr, dport: e.Dport}
+		te, exists := targetMap[key]
 		if !exists {
-			pe = &procEvents{comm: comm}
-			procMap[e.PID] = pe
+			te = &targetEvents{comm: comm, family: e.Family}
+			targetMap[key] = te
 		}
-		pe.latencies = append(pe.latencies, latUs)
+		te.latencies = append(te.latencies, latUs)
 	}
 
 	// No valid events parsed — return nil so the daemon omits this dimension.
-	if len(procMap) == 0 {
+	if len(targetMap) == 0 {
 		return nil
 	}
 
-	// ── Compute stats per process ──────────────────────────────────────────
+	// ── Compute stats per (process, target) ────────────────────────────────
 	data := &pb.NetData{}
-	for pid, pe := range procMap {
-		p50, p99, avg, max := metrics.ComputePercentiles(pe.latencies)
-		buckets := metrics.ComputeNetBuckets(pe.latencies)
+	for key, te := range targetMap {
+		p50, p99, avg, max := metrics.ComputePercentiles(te.latencies)
+		buckets := metrics.ComputeNetBuckets(te.latencies)
 
 		data.Connects = append(data.Connects, &pb.ProcessNetConnect{
-			Pid:            int32(pid),
-			Comm:           pe.comm,
-			TotalConnects:  int64(len(pe.latencies)),
+			Pid:            int32(key.pid),
+			Comm:           te.comm,
+			TotalConnects:  int64(len(te.latencies)),
 			P50LatencyUs:   p50,
 			P99LatencyUs:   p99,
 			AvgLatencyUs:   avg,
 			MaxLatencyUs:   max,
 			LatencyBuckets: buckets,
+			TargetAddr:     key.daddr,
+			TargetFamily:   uint32(te.family),
+			TargetPort:     uint32(key.dport),
+		})
+	}
+
+	// Deterministic output for the agent table and tests.
+	sort.Slice(data.Connects, func(i, j int) bool {
+		a, b := data.Connects[i], data.Connects[j]
+		if a.Pid != b.Pid {
+			return a.Pid < b.Pid
+		}
+		if a.TargetAddr != b.TargetAddr {
+			return a.TargetAddr < b.TargetAddr
+		}
+		return a.TargetPort < b.TargetPort
+	})
+	return data
+}
+
+// ── AggregateCounters (CounterProbe path: failed-connect counts) ─────────────
+
+// AggregateCounters drains the conn_fail_counts map — reading every (TGID,
+// count, comm) entry and then deleting it so counts accumulate per aggregation
+// window — and returns a *pb.NetData whose Failures field is populated.
+// Returns nil when the map is empty or unavailable. Same read-then-delete
+// pattern as memalloc.AggregateCounters; the map is the only in-kernel state,
+// so this needs no events in the perf ring to report failures.
+func (p *Probe) AggregateCounters() proto.Message {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.loadResult == nil || p.loadResult.Collection == nil {
+		return nil
+	}
+	m := p.loadResult.Collection.Maps[countersMapName]
+	if m == nil {
+		return nil
+	}
+
+	var entries []FailEntry
+	var key uint32
+	var value connFailCountValue
+	it := m.Iterate()
+	for it.Next(&key, &value) {
+		entries = append(entries, FailEntry{
+			Pid:   key,
+			Count: value.Count,
+			Comm:  DecodeComm(value.Comm),
+		})
+	}
+	if err := it.Err(); err != nil {
+		// Aborted iteration (e.g. concurrent update) — skip this window's
+		// counts rather than deleting only part of them.
+		return nil
+	}
+
+	for _, e := range entries {
+		k := e.Pid
+		_ = m.Delete(&k) // best-effort; a missed delete is drained next tick
+	}
+
+	return BuildFailuresProto(entries)
+}
+
+// BuildFailuresProto converts drained conn_fail_counts entries into a
+// *pb.NetData whose Failures field is populated. Returns nil when no entries
+// exist.
+func BuildFailuresProto(entries []FailEntry) proto.Message {
+	if len(entries) == 0 {
+		return nil
+	}
+	data := &pb.NetData{}
+	for _, e := range entries {
+		data.Failures = append(data.Failures, &pb.ProcessNetFailure{
+			Pid:            int32(e.Pid),
+			Comm:           e.Comm,
+			FailedConnects: int64(e.Count),
 		})
 	}
 	return data

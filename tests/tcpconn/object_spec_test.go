@@ -39,8 +39,9 @@ func TestObjectSpec(t *testing.T) {
 		wantValSz  uint32
 		wantMaxEnt uint32
 	}{
-		{"conn_starts", ebpf.Hash, 8, 28, 10240},   // u64 skaddr → conn_start_t
-		{"tcp_events", ebpf.PerfEventArray, 4, 4, 0}, // PERF_EVENT_ARRAY
+		{"conn_starts", ebpf.Hash, 8, 28, 10240},      // u64 skaddr → conn_start_t
+		{"tcp_events", ebpf.PerfEventArray, 4, 4, 0},  // PERF_EVENT_ARRAY
+		{"conn_fail_counts", ebpf.Hash, 4, 24, 10240}, // u32 TGID → conn_fail_count_t
 	}
 	for _, c := range checks {
 		m, ok := spec.Maps[c.name]

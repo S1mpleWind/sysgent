@@ -1,52 +1,49 @@
 package tcpconn_test
 
 import (
+	"encoding/binary"
 	"math"
 	"testing"
 
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/probe"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/tcpconn"
 )
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-// makeNetSample builds a 32-byte perf raw sample mimicking the packed C struct
+// makeNetSample builds a 40-byte perf raw sample mimicking the packed C struct
 // net_event_t:
 //
 //	[0:4]   PID       (uint32 LE)
 //	[4:8]   CPU       (uint32 LE)
 //	[8:16]  LatencyNs (uint64 LE)
 //	[16:32] Comm      (16 bytes)
-func makeNetSample(pid, cpu uint32, latencyNs uint64, comm string) []byte {
-	buf := make([]byte, 32)
-	buf[0] = byte(pid)
-	buf[1] = byte(pid >> 8)
-	buf[2] = byte(pid >> 16)
-	buf[3] = byte(pid >> 24)
+//	[32:34] Dport     (uint16 LE)
+//	[34:36] Family    (uint16 LE)
+//	[36:40] Daddr     (uint32 LE)
+func makeNetSample(pid, cpu uint32, latencyNs uint64, comm string,
+	dport uint16, family uint16, daddr uint32) []byte {
 
-	buf[4] = byte(cpu)
-	buf[5] = byte(cpu >> 8)
-	buf[6] = byte(cpu >> 16)
-	buf[7] = byte(cpu >> 24)
-
-	buf[8] = byte(latencyNs)
-	buf[9] = byte(latencyNs >> 8)
-	buf[10] = byte(latencyNs >> 16)
-	buf[11] = byte(latencyNs >> 24)
-	buf[12] = byte(latencyNs >> 32)
-	buf[13] = byte(latencyNs >> 40)
-	buf[14] = byte(latencyNs >> 48)
-	buf[15] = byte(latencyNs >> 56)
-
+	buf := make([]byte, 40)
+	binary.LittleEndian.PutUint32(buf[0:4], pid)
+	binary.LittleEndian.PutUint32(buf[4:8], cpu)
+	binary.LittleEndian.PutUint64(buf[8:16], latencyNs)
 	copy(buf[16:32], comm)
+	binary.LittleEndian.PutUint16(buf[32:34], dport)
+	binary.LittleEndian.PutUint16(buf[34:36], family)
+	binary.LittleEndian.PutUint32(buf[36:40], daddr)
 	return buf
 }
+
+// loopbackAddr is 127.0.0.1 in host-order uint32 (the convention in net_event_t).
+const loopbackAddr = 0x7f000001
 
 // ── Parse ────────────────────────────────────────────────────────────────────
 
 func TestParse_NormalSample(t *testing.T) {
 	p := &tcpconn.Probe{}
-	raw := makeNetSample(1234, 3, 50_000, "curl")
+	raw := makeNetSample(1234, 3, 50_000, "curl", 443, 2, loopbackAddr)
 
 	event, err := p.Parse(raw)
 	if err != nil {
@@ -70,6 +67,15 @@ func TestParse_NormalSample(t *testing.T) {
 	if string(e.Comm[:4]) != "curl" {
 		t.Errorf("Comm: got %q, want \"curl\"", string(e.Comm[:4]))
 	}
+	if e.Dport != 443 {
+		t.Errorf("Dport: got %d, want 443", e.Dport)
+	}
+	if e.Family != 2 {
+		t.Errorf("Family: got %d, want 2 (AF_INET)", e.Family)
+	}
+	if e.Daddr != loopbackAddr {
+		t.Errorf("Daddr: got 0x%x, want 0x%x", e.Daddr, loopbackAddr)
+	}
 }
 
 func TestParse_ShortSample(t *testing.T) {
@@ -82,7 +88,8 @@ func TestParse_ShortSample(t *testing.T) {
 
 func TestParse_MaxValues(t *testing.T) {
 	p := &tcpconn.Probe{}
-	raw := makeNetSample(math.MaxUint32, math.MaxUint32, math.MaxUint64, "abcdefghijklmno")
+	raw := makeNetSample(math.MaxUint32, math.MaxUint32, math.MaxUint64,
+		"abcdefghijklmno", math.MaxUint16, math.MaxUint16, math.MaxUint32)
 
 	event, err := p.Parse(raw)
 	if err != nil {
@@ -94,9 +101,13 @@ func TestParse_MaxValues(t *testing.T) {
 		t.Errorf("expected max values, got PID=%d CPU=%d LatencyNs=%d",
 			e.PID, e.CPU, e.LatencyNs)
 	}
+	if e.Dport != math.MaxUint16 || e.Family != math.MaxUint16 || e.Daddr != math.MaxUint32 {
+		t.Errorf("expected max target values, got Dport=%d Family=%d Daddr=%d",
+			e.Dport, e.Family, e.Daddr)
+	}
 }
 
-// ── Aggregate (connect latency) ───────────────────────────────────────────────
+// ── Aggregate (connect latency, grouped by process × target) ─────────────────
 
 func TestAggregate_Empty(t *testing.T) {
 	p := &tcpconn.Probe{}
@@ -113,7 +124,7 @@ func TestAggregate_Empty(t *testing.T) {
 
 func TestAggregate_SingleEvent(t *testing.T) {
 	p := &tcpconn.Probe{}
-	raw := makeNetSample(42, 0, 25_000, "test-app")
+	raw := makeNetSample(42, 0, 25_000, "test-app", 443, 2, loopbackAddr)
 	event, _ := p.Parse(raw)
 
 	msg := p.Aggregate([]interface{}{event})
@@ -152,66 +163,93 @@ func TestAggregate_SingleEvent(t *testing.T) {
 	if proc.LatencyBuckets["0-1ms"] != 1 {
 		t.Errorf("bucket 0-1ms: got %d, want 1", proc.LatencyBuckets["0-1ms"])
 	}
+	if proc.TargetAddr != loopbackAddr || proc.TargetPort != 443 || proc.TargetFamily != 2 {
+		t.Errorf("target: got %v:%d fam=%d, want 127.0.0.1:443 fam=2",
+			proc.TargetAddr, proc.TargetPort, proc.TargetFamily)
+	}
 }
 
-func TestAggregate_MultiplePIDs(t *testing.T) {
+func TestAggregate_MultipleTargets(t *testing.T) {
 	p := &tcpconn.Probe{}
 
-	e1, _ := p.Parse(makeNetSample(1, 0, 500, "proc-a"))          // 0.5us   → 0-1ms
-	e2, _ := p.Parse(makeNetSample(2, 1, 10_000_000, "proc-b"))   // 10ms    → 5-20ms
-	e3, _ := p.Parse(makeNetSample(1, 2, 200_000_000, "proc-a"))  // 200ms   → >100ms
+	// Same PID (1) connecting to two different targets → two rows.
+	e1, _ := p.Parse(makeNetSample(1, 0, 500, "proc-a", 80, 2, loopbackAddr))        // 127.0.0.1:80, 0.5us → 0-1ms
+	e2, _ := p.Parse(makeNetSample(1, 1, 200_000_000, "proc-a", 443, 2, 0x0a000005)) // 10.0.0.5:443, 200ms → >100ms
+	e3, _ := p.Parse(makeNetSample(2, 1, 10_000_000, "proc-b", 443, 2, 0x0a000005))  // 10.0.0.5:443, 10ms → 5-20ms
 
 	msg := p.Aggregate([]interface{}{e1, e2, e3})
 	data := msg.(*pb.NetData)
 
-	if len(data.Connects) != 2 {
-		t.Fatalf("expected 2 processes, got %d", len(data.Connects))
+	if len(data.Connects) != 3 {
+		t.Fatalf("expected 3 rows (proc-a:2 targets + proc-b), got %d", len(data.Connects))
 	}
 
-	var procA, procB *pb.ProcessNetConnect
+	byKey := map[[3]uint32]*pb.ProcessNetConnect{}
 	for _, proc := range data.Connects {
-		switch proc.Pid {
-		case 1:
-			procA = proc
-		case 2:
-			procB = proc
+		byKey[[3]uint32{uint32(proc.Pid), proc.TargetAddr, proc.TargetPort}] = proc
+	}
+
+	// 127.0.0.1:80 — one fast connect.
+	a80 := byKey[[3]uint32{1, loopbackAddr, 80}]
+	if a80 == nil {
+		t.Fatal("pid 1 → 127.0.0.1:80 row missing")
+	}
+	if a80.TotalConnects != 1 || a80.LatencyBuckets["0-1ms"] != 1 {
+		t.Errorf("a80: count=%d want 1, buckets=%v", a80.TotalConnects, a80.LatencyBuckets)
+	}
+
+	// 10.0.0.5:443 — one slow connect.
+	a443 := byKey[[3]uint32{1, 0x0a000005, 443}]
+	if a443 == nil {
+		t.Fatal("pid 1 → 10.0.0.5:443 row missing")
+	}
+	if a443.TotalConnects != 1 || a443.LatencyBuckets[">100ms"] != 1 {
+		t.Errorf("a443: count=%d want 1, buckets=%v", a443.TotalConnects, a443.LatencyBuckets)
+	}
+	if a443.AvgLatencyUs != 200_000.0 {
+		t.Errorf("a443 avg: got %f, want 200000.0", a443.AvgLatencyUs)
+	}
+
+	// proc-b to 10.0.0.5:443.
+	b443 := byKey[[3]uint32{2, 0x0a000005, 443}]
+	if b443 == nil {
+		t.Fatal("pid 2 → 10.0.0.5:443 row missing")
+	}
+	if b443.Comm != "proc-b" || b443.LatencyBuckets["5-20ms"] != 1 {
+		t.Errorf("b443: comm=%q buckets=%v", b443.Comm, b443.LatencyBuckets)
+	}
+}
+
+func TestAggregate_SortedByPIDThenTarget(t *testing.T) {
+	p := &tcpconn.Probe{}
+	// Deliberately inserted out of order; result must be sorted by (pid, daddr, dport).
+	e1, _ := p.Parse(makeNetSample(2, 0, 100, "b", 443, 2, 0x0a000005))
+	e2, _ := p.Parse(makeNetSample(1, 0, 100, "a", 443, 2, 0x0a000005))
+	e3, _ := p.Parse(makeNetSample(1, 0, 100, "a", 80, 2, loopbackAddr))
+
+	data := p.Aggregate([]interface{}{e1, e2, e3}).(*pb.NetData)
+	if len(data.Connects) != 3 {
+		t.Fatalf("expected 3 rows, got %d", len(data.Connects))
+	}
+	// daddr sorts numerically: 10.0.0.5 (0x0a000005) < 127.0.0.1 (0x7f000001).
+	for i, want := range []struct{ pid int32; daddr, dport uint32 }{
+		{1, 0x0a000005, 443},
+		{1, loopbackAddr, 80},
+		{2, 0x0a000005, 443},
+	} {
+		got := data.Connects[i]
+		if got.Pid != want.pid || got.TargetAddr != want.daddr || got.TargetPort != want.dport {
+			t.Errorf("row %d: got pid=%d %d:%d, want pid=%d %d:%d",
+				i, got.Pid, got.TargetAddr, got.TargetPort, want.pid, want.daddr, want.dport)
 		}
-	}
-
-	if procA == nil {
-		t.Fatal("PID 1 not found")
-	}
-	if procB == nil {
-		t.Fatal("PID 2 not found")
-	}
-
-	if procA.TotalConnects != 2 {
-		t.Errorf("proc-a count: got %d, want 2", procA.TotalConnects)
-	}
-	if procA.Comm != "proc-a" {
-		t.Errorf("proc-a comm: got %q, want \"proc-a\"", procA.Comm)
-	}
-	if procA.AvgLatencyUs != 100_000.25 {
-		t.Errorf("proc-a avg: got %f, want 100000.25", procA.AvgLatencyUs)
-	}
-	if procA.LatencyBuckets["0-1ms"] != 1 || procA.LatencyBuckets[">100ms"] != 1 {
-		t.Errorf("proc-a buckets: got %v, want 0-1ms=1 and >100ms=1",
-			procA.LatencyBuckets)
-	}
-
-	if procB.TotalConnects != 1 {
-		t.Errorf("proc-b count: got %d, want 1", procB.TotalConnects)
-	}
-	if procB.LatencyBuckets["5-20ms"] != 1 {
-		t.Errorf("proc-b bucket 5-20ms: got %d, want 1",
-			procB.LatencyBuckets["5-20ms"])
 	}
 }
 
 func TestAggregate_NullTerminatedComm(t *testing.T) {
 	p := &tcpconn.Probe{}
 
-	raw := makeNetSample(555, 0, 10_000, "python\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+	raw := makeNetSample(555, 0, 10_000,
+		"python\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 5432, 2, loopbackAddr)
 	event, _ := p.Parse(raw)
 
 	msg := p.Aggregate([]interface{}{event})
@@ -231,11 +269,47 @@ func TestAggregate_UnknownTypeIgnored(t *testing.T) {
 	}
 }
 
+// ── BuildFailuresProto (failed-connect counts) ───────────────────────────────
+
+func TestBuildFailuresProto_Empty(t *testing.T) {
+	msg := tcpconn.BuildFailuresProto(nil)
+	if msg != nil {
+		t.Fatalf("expected nil for empty input, got %T", msg)
+	}
+	msg = tcpconn.BuildFailuresProto([]tcpconn.FailEntry{})
+	if msg != nil {
+		t.Fatalf("expected nil for empty slice, got %T", msg)
+	}
+}
+
+func TestBuildFailuresProto_Entries(t *testing.T) {
+	msg := tcpconn.BuildFailuresProto([]tcpconn.FailEntry{
+		{Pid: 10, Count: 3, Comm: "curl"},
+		{Pid: 20, Count: 1, Comm: "ssh"},
+	})
+	if msg == nil {
+		t.Fatal("expected non-nil result")
+	}
+	data := msg.(*pb.NetData)
+	if len(data.Failures) != 2 {
+		t.Fatalf("expected 2 failures, got %d", len(data.Failures))
+	}
+	if data.Connects != nil {
+		t.Error("connects should be nil (failure path only populates Failures)")
+	}
+	byPid := map[int32]*pb.ProcessNetFailure{}
+	for _, f := range data.Failures {
+		byPid[f.Pid] = f
+	}
+	if f := byPid[10]; f == nil || f.Comm != "curl" || f.FailedConnects != 3 {
+		t.Errorf("pid 10: got %+v, want curl × 3", f)
+	}
+	if f := byPid[20]; f == nil || f.Comm != "ssh" || f.FailedConnects != 1 {
+		t.Errorf("pid 20: got %+v, want ssh × 1", f)
+	}
+}
+
 // ── Interface compliance (compile-time check) ────────────────────────────────
 
-var _ interface {
-	Name() string
-	ObjectPath() string
-	EventsMapName() string
-	EventSize() int
-} = (*tcpconn.Probe)(nil)
+var _ probe.Probe = (*tcpconn.Probe)(nil)
+var _ probe.CounterProbe = (*tcpconn.Probe)(nil)
