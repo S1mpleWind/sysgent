@@ -161,8 +161,8 @@ func TestAggregate_SingleEvent(t *testing.T) {
 func TestAggregate_MultiplePIDs(t *testing.T) {
 	p := &memalloc.Probe{}
 
-	e1, _ := p.Parse(makeMemSample(1, 0, 500, "proc-a"))     // 0.5us  → 0-1ms
-	e2, _ := p.Parse(makeMemSample(2, 1, 5_000_000, "proc-b")) // 5ms    → 1-10ms
+	e1, _ := p.Parse(makeMemSample(1, 0, 500, "proc-a"))         // 0.5us  → 0-1ms
+	e2, _ := p.Parse(makeMemSample(2, 1, 5_000_000, "proc-b"))   // 5ms    → 1-10ms
 	e3, _ := p.Parse(makeMemSample(1, 2, 200_000_000, "proc-a")) // 200ms → 100ms-1s
 
 	msg := p.Aggregate([]interface{}{e1, e2, e3})

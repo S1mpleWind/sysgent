@@ -10,6 +10,7 @@ DAEMON_BIN := bin/daemon
 
 AGENT_DIR := agent
 AGENT_REQ := agent/requirements.txt
+AGENT_REQ_DEV := agent/requirements-dev.txt
 
 PROTO_SRC := daemon/api/agent.proto
 PROTO_GO_DIR := daemon/api/gen
@@ -24,7 +25,7 @@ PROTOC  ?= protoc
 # protoc-gen-go and protoc-gen-go-grpc must be in PATH (typically ~/go/bin)
 export PATH := $(HOME)/go/bin:$(PATH)
 
-.PHONY: all build build-ebpf build-daemon build-agent proto run-daemon run-agent clean
+.PHONY: all build build-ebpf build-daemon build-agent proto run-daemon run-agent test test-go test-go-race test-py lint cover proto-check clean
 
 all: build
 
@@ -78,6 +79,41 @@ proto: $(PROTO_SRC) scripts/fix_proto_imports.py
 	# Fix Python imports (make them absolute)
 	$(UV) run python scripts/fix_proto_imports.py $(PROTO_PY_DIR)
 	@echo "gRPC stubs generated"
+
+# ─── Test ─────────────────────────────────────────────────────────────────────
+test: test-go test-py
+	@echo "=== All tests passed ==="
+
+# test-go depends on build-ebpf so the object_spec tests actually exercise the
+# C↔Go map/struct coupling against the real .o files.
+test-go: build-ebpf
+	$(GO) test ./... -count=1
+
+test-go-race: build-ebpf
+	$(GO) test -race ./... -count=1
+
+test-py:
+	$(UV) pip install -r $(AGENT_REQ_DEV)
+	$(UV) run pytest agent/tests -q
+
+# ─── Lint / Coverage ──────────────────────────────────────────────────────────
+lint:
+	@$(GO) vet ./...
+	@if [ -n "$$(gofmt -l daemon/ tests/)" ]; then \
+		echo "gofmt 需要修正："; \
+		gofmt -l daemon/ tests/; \
+		exit 1; \
+	fi
+	@echo "lint ok"
+
+cover:
+	$(GO) test ./... -coverprofile=/tmp/sysgent.cover
+	$(GO) tool cover -func=/tmp/sysgent.cover
+
+# Regenerate stubs then fail if any generated file drifted from what's committed.
+proto-check: proto
+	git diff --exit-code -- daemon/api/gen agent/grpc_client
+	@echo "proto stubs in sync"
 
 # ─── Run ─────────────────────────────────────────────────────────────────────
 run-daemon: $(DAEMON_BIN)

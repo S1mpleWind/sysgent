@@ -47,9 +47,9 @@ func TestObjectSpec(t *testing.T) {
 		wantValSz  uint32
 		wantMaxEnt uint32
 	}{
-		{"reclaim_starts", ebpf.Hash, 4, 8, 10240},                  // u32 → u64
-		{"reclaim_events", ebpf.PerfEventArray, 4, 4, 0},            // PERF_EVENT_ARRAY
-		{"alloc_counts", ebpf.Hash, 4, 24, 10240},                   // u32 → alloc_count_t
+		{"reclaim_starts", ebpf.Hash, 4, 8, 10240},       // u32 → u64
+		{"reclaim_events", ebpf.PerfEventArray, 4, 4, 0}, // PERF_EVENT_ARRAY
+		{"alloc_counts", ebpf.Hash, 4, 24, 10240},        // u32 → alloc_count_t
 	}
 	for _, c := range checks {
 		m, ok := spec.Maps[c.name]

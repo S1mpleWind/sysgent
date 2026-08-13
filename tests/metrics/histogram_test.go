@@ -111,11 +111,11 @@ func TestComputeBuckets_AllRanges(t *testing.T) {
 
 func TestComputeBuckets_Boundary(t *testing.T) {
 	vals := []float64{
-		0,     // 0-1ms
-		1000,  // 0-1ms (exact boundary, <= 1000)
-		1001,  // 1-5ms
-		5000,  // 1-5ms (exact boundary)
-		5001,  // 5-20ms
+		0,    // 0-1ms
+		1000, // 0-1ms (exact boundary, <= 1000)
+		1001, // 1-5ms
+		5000, // 1-5ms (exact boundary)
+		5001, // 5-20ms
 	}
 	b := metrics.ComputeBuckets(vals)
 
@@ -147,11 +147,11 @@ func TestComputeSchedBuckets_Empty(t *testing.T) {
 
 func TestComputeSchedBuckets_AllRanges(t *testing.T) {
 	vals := []float64{
-		25,    // 0-50us
-		100,   // 50-200us
-		500,   // 200us-1ms
-		3000,  // 1-5ms
-		8000,  // >5ms
+		25,   // 0-50us
+		100,  // 50-200us
+		500,  // 200us-1ms
+		3000, // 1-5ms
+		8000, // >5ms
 	}
 	b := metrics.ComputeSchedBuckets(vals)
 
@@ -174,11 +174,11 @@ func TestComputeSchedBuckets_AllRanges(t *testing.T) {
 
 func TestComputeSchedBuckets_Boundary(t *testing.T) {
 	vals := []float64{
-		0,    // 0-50us
-		50,   // 0-50us (exact boundary, <= 50)
-		51,   // 50-200us
-		200,  // 50-200us (exact boundary)
-		201,  // 200us-1ms
+		0,   // 0-50us
+		50,  // 0-50us (exact boundary, <= 50)
+		51,  // 50-200us
+		200, // 50-200us (exact boundary)
+		201, // 200us-1ms
 	}
 	b := metrics.ComputeSchedBuckets(vals)
 
@@ -237,11 +237,11 @@ func TestComputeMemBuckets_AllRanges(t *testing.T) {
 
 func TestComputeMemBuckets_Boundary(t *testing.T) {
 	vals := []float64{
-		0,      // 0-1ms
-		1000,   // 0-1ms (exact boundary, <= 1000)
-		1001,   // 1-10ms
-		10000,  // 1-10ms (exact boundary)
-		10001,  // 10-100ms
+		0,     // 0-1ms
+		1000,  // 0-1ms (exact boundary, <= 1000)
+		1001,  // 1-10ms
+		10000, // 1-10ms (exact boundary)
+		10001, // 10-100ms
 	}
 	b := metrics.ComputeMemBuckets(vals)
 
@@ -300,11 +300,11 @@ func TestComputeNetBuckets_AllRanges(t *testing.T) {
 
 func TestComputeNetBuckets_Boundary(t *testing.T) {
 	vals := []float64{
-		0,     // 0-1ms
-		1000,  // 0-1ms (exact boundary, <= 1000)
-		1001,  // 1-5ms
-		5000,  // 1-5ms (exact boundary)
-		5001,  // 5-20ms
+		0,    // 0-1ms
+		1000, // 0-1ms (exact boundary, <= 1000)
+		1001, // 1-5ms
+		5000, // 1-5ms (exact boundary)
+		5001, // 5-20ms
 	}
 	b := metrics.ComputeNetBuckets(vals)
 

@@ -232,7 +232,10 @@ func TestAggregate_SortedByPIDThenTarget(t *testing.T) {
 		t.Fatalf("expected 3 rows, got %d", len(data.Connects))
 	}
 	// daddr sorts numerically: 10.0.0.5 (0x0a000005) < 127.0.0.1 (0x7f000001).
-	for i, want := range []struct{ pid int32; daddr, dport uint32 }{
+	for i, want := range []struct {
+		pid          int32
+		daddr, dport uint32
+	}{
 		{1, 0x0a000005, 443},
 		{1, loopbackAddr, 80},
 		{2, 0x0a000005, 443},
