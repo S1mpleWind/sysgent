@@ -8,13 +8,18 @@
  * connect latency ⇒ network latency / packet loss; low connect latency
  * combined with high block-IO or sched latency ⇒ the bottleneck is elsewhere.
  *
- * Only successful client-side connects are measured (per scope decision):
+ * Only successful client-side connects are timed (per scope decision):
  *   - oldstate != SYN_SENT transitions are ignored — this excludes the
  *     server side (LISTEN→SYN_RECV→ESTABLISHED never passes through
  *     SYN_SENT), so passive sockets are naturally not measured.
  *   - a SYN_SENT leaving to any state other than ESTABLISHED (failure /
- *     timeout / cancel) just deletes the pending start so the map cannot
- *     leak entries; failed connects are not counted.
+ *     timeout / cancel) deletes the pending start so the map cannot leak,
+ *     and increments an in-kernel per-TGID failure counter (conn_fail_counts,
+ *     drained by the daemon each tick — see the CounterProbe path in Go).
+ * Each event also carries the connect target (dport/family/daddr), read from
+ * the tracepoint ctx at the ESTABLISHED transition, so the agent can group
+ * latency by "process × target address". daddr is u32 — IPv6 targets only
+ * preserve the low 32 bits (documented limitation).
  *
  * pid/comm are captured at the SYN_SENT transition — where current task IS
  * the process that called connect() — and stored in the map value, because
@@ -46,10 +51,11 @@ typedef __u32 u32;
  *   offset:16 oldstate (4)
  *   offset:20 newstate (4)
  *   offset:24 sport (2), 26 dport (2)
- *   offset:28 family (2), 30 protocol (2)
- *   offset:32 saddr (8), 40 daddr (8)
- * Only skaddr/oldstate/newstate/family/protocol are read; sport/dport/saddr/
- * daddr document the full layout. */
+ *   offset:28 family (2), 30 protocol (1, +1 pad)
+ *   offset:32 saddr (4), 36 daddr (4)
+ * sport/dport/family/protocol/saddr/daddr are read; saddr/daddr are __u32
+ * (NOT u64 — an earlier revision misdeclared them; harmless while unread,
+ * but wrong now that dport/daddr feed the emitted event). */
 struct inet_sock_set_state_ctx {
     __u16 common_type;
     __u8  common_flags;
@@ -62,9 +68,9 @@ struct inet_sock_set_state_ctx {
     __u16 sport;       /* offset 24 */
     __u16 dport;       /* offset 26 */
     __u16 family;      /* offset 28 */
-    __u16 protocol;    /* offset 30 */
-    __u64 saddr;       /* offset 32 */
-    __u64 daddr;       /* offset 40 */
+    __u16 protocol;    /* offset 30 (real __u8 + 1 pad byte; u16 read keeps existing behaviour) */
+    __u32 saddr;       /* offset 32 */
+    __u32 daddr;       /* offset 36 */
 } __attribute__((packed));
 
 /* ===== In-flight connect start ===== */
@@ -77,6 +83,17 @@ struct conn_start_t {
     char comm[16];  /* offset 12, size 16 */
 } __attribute__((packed));
 _Static_assert(sizeof(struct conn_start_t) == 28, "conn_start_t must be 28 bytes");
+
+/* Value of the conn_fail_counts map: failed connects accumulated in-kernel.
+ * The daemon reads this map each aggregation tick (CounterProbe path) — same
+ * pattern as mem_alloc.c's alloc_counts — so per-window failure counts are
+ * exposed without flooding the perf ring. pid/comm are the connecting process
+ * captured at SYN_SENT (the failure transition runs in softirq context). */
+struct conn_fail_count_t {
+    u64 count;      /* offset 0, size 8  — failed connects since last drain */
+    char comm[16];  /* offset 8, size 16 — connecting process name          */
+} __attribute__((packed));
+_Static_assert(sizeof(struct conn_fail_count_t) == 24, "conn_fail_count_t must be 24 bytes");
 
 /* ===== Maps ===== */
 /* skaddr (socket pointer) → connect start. One entry per in-flight connect;
@@ -97,6 +114,17 @@ struct {
     __uint(key_size, sizeof(u32));
     __uint(value_size, sizeof(u32));
 } tcp_events SEC(".maps");
+
+/* Failed-connect counters (TGID → conn_fail_count_t), accumulated in-kernel.
+ * The failure transition (SYN_SENT → non-ESTABLISHED) fires in softirq
+ * context; the count and comm come from the conn_starts value captured at
+ * SYN_SENT. Drained by the daemon each tick, then the entries are deleted. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 10240);
+    __type(key, u32);
+    __type(value, struct conn_fail_count_t);
+} conn_fail_counts SEC(".maps");
 
 /* ===== Tracepoint: Socket State Change ===== */
 SEC("tracepoint/sock/inet_sock_set_state")
@@ -134,8 +162,35 @@ int trace_conn_state(struct inet_sock_set_state_ctx *ctx)
             event.latency_ns = bpf_ktime_get_ns() - start->start_ns;
             __builtin_memcpy(&event.comm, start->comm, sizeof(event.comm));
 
+            /* Target identity comes straight from this socket's state change
+             * (the ctx always carries the address the socket is connecting
+             * to). Convert network order → host order (__builtin_bswap keeps
+             * the vendored bpf_helpers.h minimal). daddr is u32, so IPv6
+             * targets keep only their low 32 bits. */
+            event.dport = __builtin_bswap16(ctx->dport);
+            event.family = ctx->family;
+            event.daddr = __builtin_bswap32(ctx->daddr);
+
             bpf_perf_event_output(ctx, &tcp_events, BPF_F_CURRENT_CPU,
                                   &event, sizeof(event));
+        } else {
+            /* Failed connect (SYN_SENT → anything but ESTABLISHED): count it
+             * in-kernel. Runs in softirq context, so use the pid/comm stored
+             * at SYN_SENT. The daemon drains conn_fail_counts each tick. */
+            u32 pid = start->pid;
+            struct conn_fail_count_t *cnt =
+                bpf_map_lookup_elem(&conn_fail_counts, &pid);
+            if (cnt != NULL) {
+                /* Non-atomic RMW, same as mem_alloc.c's alloc_counts: under
+                 * concurrency the count may slightly under-read, which the
+                 * agent prompt documents as an order-of-magnitude figure. */
+                cnt->count++;
+            } else {
+                struct conn_fail_count_t nv = {};
+                nv.count = 1;
+                __builtin_memcpy(nv.comm, start->comm, sizeof(nv.comm));
+                bpf_map_update_elem(&conn_fail_counts, &pid, &nv, BPF_ANY);
+            }
         }
         /* Success or failure: drop the pending start so the map can't leak. */
         bpf_map_delete_elem(&conn_starts, &skaddr);

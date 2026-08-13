@@ -39,18 +39,27 @@ _Static_assert(sizeof(struct mem_event_t) == 32, "mem_event_t must be 32 bytes")
 
 /* net_event_t is serialized via perf_event_array (raw bytes), same packed
  * convention as sched/mem_event_t. The daemon's tcpconn.Probe.Parse reads it
- * at fixed offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm.
+ * at fixed offsets [0:4] pid, [4:8] cpu, [8:16] latency_ns, [16:32] comm,
+ * [32:34] dport, [34:36] family, [36:40] daddr.
  * pid/comm are captured at the SYN_SENT transition (where current task IS the
  * process that called connect()); at ESTABLISHED the SYN-ACK is processed in
- * softirq/bottom-half context where current task may not be the connector.    */
+ * softirq/bottom-half context where current task may not be the connector.
+ * dport/family/daddr are read from the tracepoint ctx at the ESTABLISHED
+ * transition (same socket state change carries them); dport is host order
+ * (bpf_ntohs), daddr is host order (bpf_ntohl). daddr is a u32 — for IPv6
+ * targets only the low 32 bits survive (documented limitation). The cpu field
+ * is kept for symmetry with sched/mem_event_t but is not aggregated in Go.    */
 struct net_event_t {
     unsigned int pid;               /* offset 0, size 4  — connecting process TGID */
-    unsigned int cpu;               /* offset 4, size 4  */
+    unsigned int cpu;               /* offset 4, size 4  — kept for symmetry, unused */
     unsigned long long latency_ns;  /* offset 8, size 8  — SYN_SENT→ESTABLISHED  */
     char comm[16];                  /* offset 16, size 16 */
+    unsigned short dport;           /* offset 32, size 2  — target port (host order)  */
+    unsigned short family;          /* offset 34, size 2  — 2=AF_INET, 10=AF_INET6   */
+    unsigned int daddr;             /* offset 36, size 4  — target IPv4 (host order) */
 } __attribute__((packed));
 
-_Static_assert(sizeof(struct net_event_t) == 32, "net_event_t must be 32 bytes");
+_Static_assert(sizeof(struct net_event_t) == 40, "net_event_t must be 40 bytes");
 
 /* alloc_count_t is the VALUE of the alloc_counts map (not sent via perf ring).
  * The eBPF probe accumulates page-allocation counts in-kernel and the daemon
