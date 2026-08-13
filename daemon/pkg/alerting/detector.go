@@ -30,12 +30,17 @@ const (
 type Config struct {
 	ThresholdUs float64 // P99 above this (µs) marks the process anomalous
 	MinSamples  int64   // a process needs at least this many samples to count
+
+	// CriticalThresholdUs grades an anomaly alert "critical" when the worst
+	// offender's P99 exceeds it; 0 disables critical grading for the dimension
+	// (alerts stay "warning"). Recovery alerts are always "warning".
+	CriticalThresholdUs float64
 }
 
 // DefaultConfig returns the threshold set aligned with the diagnostic
-// methodology in the agent's system prompt. Each threshold is the lower bound
-// of the dimension's largest latency bucket (i.e. P99 in the catch-all bucket
-// is an anomaly):
+// methodology in the agent's system prompt. Each warning threshold is the
+// lower bound of the dimension's largest latency bucket (i.e. P99 in the
+// catch-all bucket is an anomaly):
 //
 //	io:  >100ms — deep-queue / hardware-bound I/O
 //	cpu: >5ms   — sched catch-all bucket; P99 over 5ms is heavy contention
@@ -45,14 +50,18 @@ type Config struct {
 //	             Do not "fix" this to 1000000.
 //	net: >100ms — "P99 in >100ms bucket → RTT / packet loss".
 //
+// Critical thresholds mark a P99 that is no longer a spike but a deep hang:
+// io/net/mem >1s (mem exactly the bucket catch-all the prompt calls "严重"),
+// cpu >50ms (a thread waiting 50ms to be scheduled is being starved).
+//
 // MinSamples guards against transient single-tick spikes: io/cpu/mem need 3
 // samples, net needs 1 (connects are sparse — one slow connect is meaningful).
 func DefaultConfig() map[string]Config {
 	return map[string]Config{
-		DimIO:  {ThresholdUs: 100000, MinSamples: 3},
-		DimCPU: {ThresholdUs: 5000, MinSamples: 3},
-		DimMem: {ThresholdUs: 100000, MinSamples: 3},
-		DimNet: {ThresholdUs: 100000, MinSamples: 1},
+		DimIO:  {ThresholdUs: 100000, MinSamples: 3, CriticalThresholdUs: 1000000},
+		DimCPU: {ThresholdUs: 5000, MinSamples: 3, CriticalThresholdUs: 50000},
+		DimMem: {ThresholdUs: 100000, MinSamples: 3, CriticalThresholdUs: 1000000},
+		DimNet: {ThresholdUs: 100000, MinSamples: 1, CriticalThresholdUs: 1000000},
 	}
 }
 
@@ -162,6 +171,10 @@ func collectProcesses(dim string, snap *pb.MetricsSnapshot) []procMetric {
 
 // buildAlert assembles an anomaly (recovered=false) or recovery (recovered=true)
 // alert. Anomaly alerts carry the top-3 offenders with per-process detail.
+// Grading: the alert is "critical" when the worst offender (offenders[0], P99
+// desc) clears the dimension's CriticalThresholdUs; otherwise "warning". The
+// grade is decided by the worst process because a single deep hang is what
+// should escalate, even if the rest are merely slow.
 func buildAlert(dim string, cfg Config, offenders []procMetric, recovered bool) *pb.Alert {
 	a := &pb.Alert{
 		TimestampUnixNs: time.Now().UnixNano(),
@@ -175,6 +188,10 @@ func buildAlert(dim string, cfg Config, offenders []procMetric, recovered bool) 
 		return a
 	}
 
+	if cfg.CriticalThresholdUs > 0 && offenders[0].P99Us > cfg.CriticalThresholdUs {
+		a.Severity = "critical"
+	}
+
 	n := len(offenders)
 	if n > topN {
 		n = topN
@@ -184,15 +201,19 @@ func buildAlert(dim string, cfg Config, offenders []procMetric, recovered bool) 
 		parts = append(parts, fmt.Sprintf("%s(PID %d, P99=%.0fµs, 样本=%d)",
 			p.Comm, p.Pid, p.P99Us, p.Count))
 		a.Processes = append(a.Processes, &pb.AlertProcess{
-			Pid:           p.Pid,
-			Comm:          p.Comm,
-			Count:         p.Count,
-			P99LatencyUs:  p.P99Us,
-			MaxLatencyUs:  p.MaxUs,
+			Pid:          p.Pid,
+			Comm:         p.Comm,
+			Count:        p.Count,
+			P99LatencyUs: p.P99Us,
+			MaxLatencyUs: p.MaxUs,
 		})
 	}
-	a.Message = fmt.Sprintf("%s 维度异常：%d 个进程 P99 延迟超过 %.0fµs。Top: %s",
-		dimName(dim), len(offenders), cfg.ThresholdUs, strings.Join(parts, ", "))
+	prefix := ""
+	if a.Severity == "critical" {
+		prefix = "⚠️ 严重："
+	}
+	a.Message = fmt.Sprintf("%s%s 维度异常：%d 个进程 P99 延迟超过 %.0fµs。Top: %s",
+		prefix, dimName(dim), len(offenders), cfg.ThresholdUs, strings.Join(parts, ", "))
 	return a
 }
 
