@@ -47,9 +47,9 @@ type NetEvent struct {
 	CPU       uint32
 	LatencyNs uint64
 	Comm      [16]byte
-	Dport     uint16    // target port, host order
-	Family    uint16    // 2=AF_INET, 10=AF_INET6
-	Daddr     [16]byte  // v4 host-order in [0:4]; v6 full 16 bytes (network order)
+	Dport     uint16   // target port, host order
+	Family    uint16   // 2=AF_INET, 10=AF_INET6
+	Daddr     [16]byte // v4 host-order in [0:4]; v6 full 16 bytes (network order)
 }
 
 const (
@@ -182,10 +182,10 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 
 	// ── Group by (PID, target) ─────────────────────────────────────────────
 	type targetKey struct {
-		pid   uint32
+		pid    uint32
 		family uint16
-		daddr [16]byte // v4 host-order in [0:4]; v6 full network-order bytes
-		dport uint16
+		daddr  [16]byte // v4 host-order in [0:4]; v6 full network-order bytes
+		dport  uint16
 	}
 	type targetEvents struct {
 		comm      string

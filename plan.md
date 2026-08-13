@@ -1028,10 +1028,10 @@ Go daemon 聚合器 ── 时间对齐 + 合并 ──→ 单条 gRPC 流（Met
 
 ### 14.2 网络维度细化（失败计数 + 目标地址分组）
 
-- `net_event_t` 32→40 字节：`[32:34] dport`、`[34:36] family`、`[36:40] daddr`（全部主机序）。ESTABLISHED 分支直接从 tracepoint ctx 读 `dport/family/daddr`（同一 socket 状态迁移事件），`conn_start_t`（28B，纯内核 map 值）无需扩大。
+- `net_event_t` 32→52 字节：`[32:34] dport`（主机序）、`[34:36] family`、`[36:52] daddr`（16 字节 union —— 主机序 IPv4 在低 4 字节，或完整网络序 IPv6）。ESTABLISHED 分支直接从 tracepoint ctx 读 `dport/family/daddr`（同一 socket 状态迁移事件），`conn_start_t`（28B，纯内核 map 值）无需扩大。
 - 失败计数走第三个 `CounterProbe` 路径（镜像 memalloc `alloc_counts`）：`conn_fail_counts` HASH map（key TGID → 24B `{count, comm}`），SYN_SENT 离开到非 ESTABLISHED 时用 conn_starts 里存的 pid/comm（softirq 上下文不能读当前任务）就地累加，daemon 每 tick 读后删。
-- Go 聚合键从 `PID` 改为 `(PID, Daddr, Dport)`：同进程连不同目标 → 多行 `ProcessNetConnect`，各带 `target_addr/family/port`。daemon ticker 对 perf 路径的 `connects` 与 counter 路径的 `failures` 做**子字段合并**（非整体覆盖），否则 counter 循环会清掉 perf 的建连行。
-- Python `get_formatted_net` 连接表新增「目标地址 / 端口」列（IPv4 用 `inet_ntoa`；family==10 标注 `[v6低32位]`），失败连接仅非空时渲染「**失败建连计数**」小节；窗口回扫取最近有数据的快照。
+- Go 聚合键从 `PID` 改为 `(PID, Family, Daddr[16], Dport)`：同进程连不同目标 → 多行 `ProcessNetConnect`，各带 `target_addr`（v4 主机序）/`target_addr_v6`（family==10 的完整 16 字节）/`target_family/target_port`。daemon ticker 对 perf 路径的 `connects` 与 counter 路径的 `failures` 做**子字段合并**（非整体覆盖），否则 counter 循环会清掉 perf 的建连行。
+- Python `get_formatted_net` 连接表新增「目标地址 / 端口」列：v4 用 `inet_ntoa`，v6 有 `target_addr_v6` 时用 `inet_ntop` 渲染完整 128 位、无该字段时回退 `[v6低32位]` 标注（兼容旧 daemon）。失败连接仅非空时渲染「**失败建连计数**」小节；窗口回扫取最近有数据的快照。
 
 ### 14.3 健壮性
 
@@ -1047,6 +1047,10 @@ Go daemon 聚合器 ── 时间对齐 + 合并 ──→ 单条 gRPC 流（Met
 
 ### 14.5 遗留限制
 
-- **IPv6 目标地址仅低 32 位**：`daddr` 是 u32，IPv6 目标只能取低 32 位（已文档化：代码注释 + 提示词 + 本段）。
-- **失败计数是量级参考**：`conn_fail_count` 内核累加与 daemon 读后删并发，数值略偏低；提示词注明为窗口内实测参考。
-- **net_event_t 40B 是 C↔Go 锁步约束**：改动需同步 `common.h`、`tcpconn` 的 `rawEventSize` 与 offsets、object_spec 测试。
+- **失败计数是量级参考**：`conn_fail_count` / `alloc_count` 的递增原子，但 daemon 读后删与内核累加并发，数值略偏低；提示词注明为窗口内实测参考。
+- **net_event_t 52B 是 C↔Go 锁步约束**：改动需同步 `common.h`、`tcpconn` 的 `rawEventSize` 与 offsets、object_spec 测试。
+
+### 14.6 阶段 6 打磨（完整 IPv6 目标 + 原子计数，b75217e/e8cd985/6f36793/ceb79da）
+
+- **完整 IPv6 目标**：`net_event_t` 40→52 字节，`daddr` 改为 16 字节 union —— `v4`（主机序）或 `v6`（完整 128 位网络序，memcpy `ctx->daddr_v6`）。proto 新增 `ProcessNetConnect.target_addr_v6`（bytes 12），Go 按 `(PID, Family, Daddr[16], Dport)` 分组、`family==10` 填 `TargetAddrV6`、排序 v4 按主机序数值 / v6 按 16 字节比较；Python `inet_ntop` 渲染完整 v6（无字段回退 `[v6低32位]` 标注）。此前「IPv6 只取低 32 位」的文档化限制已消除。
+- **原子计数**：`alloc_counts` / `conn_fail_counts` 的 count 递增改用 `__sync_fetch_and_add`；两个计数结构去掉 `packed`（天然对齐、布局不变、消除 `-Waddress-of-packed-member`），`_Static_assert` 24B 保留。计数仍是量级参考（读后删竞态，见 14.5）。
