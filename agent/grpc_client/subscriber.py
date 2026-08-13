@@ -24,6 +24,8 @@ class IOMetricsSubscriber:
         self.stub = agent_pb2_grpc.MetricsStub(self.channel)
         self._latest_snapshot = None
         self._history = deque(maxlen=60)  # 60 seconds sliding window
+        self._alerts = deque(maxlen=20)   # recent anomaly alerts
+        self.on_alert = None              # callable(alert) invoked on the receiver thread
         self._lock = threading.Lock()
         self._connected = False
         self._stopped = False
@@ -34,13 +36,29 @@ class IOMetricsSubscriber:
             backoff = _RECONNECT_DELAY_SEC
             while not self._stopped:
                 try:
-                    for snapshot in self.stub.StreamMetrics(
+                    for msg in self.stub.StreamMetrics(
                         agent_pb2.StreamRequest(interval_ms=1000)
                     ):
-                        with self._lock:
-                            self._latest_snapshot = snapshot
-                            self._history.append(snapshot)
-                            self._connected = True
+                        if msg.HasField('snapshot'):
+                            # Store the unwrapped snapshot, not the envelope —
+                            # the formatters read snapshot fields directly.
+                            snapshot = msg.snapshot
+                            with self._lock:
+                                self._latest_snapshot = snapshot
+                                self._history.append(snapshot)
+                                self._connected = True
+                        elif msg.HasField('alert'):
+                            alert = msg.alert
+                            with self._lock:
+                                self._alerts.append(alert)
+                                self._connected = True
+                            backoff = _RECONNECT_DELAY_SEC  # reset on successful receive
+                            # Invoke the callback outside the lock so it can
+                            # call back into subscriber methods without deadlock.
+                            callback = self.on_alert
+                            if callback is not None:
+                                callback(alert)
+                            continue
                         backoff = _RECONNECT_DELAY_SEC  # reset on successful receive
                 except grpc.RpcError as e:
                     if self._stopped:
@@ -281,6 +299,40 @@ class IOMetricsSubscriber:
                 )
 
             return "\n".join(lines)
+
+    def format_alert(self, alert) -> str:
+        """Render an anomaly/recovery alert as a Markdown banner.
+
+        Units are microseconds, consistent with the get_formatted_* tables.
+        """
+        ts = time.strftime(
+            "%Y-%m-%d %H:%M:%S",
+            time.localtime(alert.timestamp_unix_ns / 1e9),
+        )
+        dim = {"io": "IO", "cpu": "CPU 调度", "mem": "内存", "net": "网络"}.get(
+            alert.dimension, alert.dimension
+        )
+        status = "已恢复" if alert.recovered else alert.severity.upper()
+
+        lines = [
+            "\n🔔 SysGent 主动告警",
+            "=" * 40,
+            f"时间: {ts}",
+            f"维度: {dim}",
+            f"级别: {status}",
+            f"消息: {alert.message}",
+            "",
+        ]
+        if alert.processes:
+            lines.append("| 进程 | PID | 样本数 | P99(μs) | 最大(μs) |")
+            lines.append("|------|-----|--------|---------|----------|")
+            for p in alert.processes:
+                lines.append(
+                    f"| {p.comm} | {p.pid} | {p.count} | "
+                    f"{p.p99_latency_us:.1f} | {p.max_latency_us:.1f} |"
+                )
+            lines.append("")
+        return "\n".join(lines)
 
     def get_latest_snapshot(self):
         """Get the latest raw snapshot."""
