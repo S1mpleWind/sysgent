@@ -13,7 +13,7 @@
 // that called connect().
 //
 // This dimension has TWO data paths (like memalloc):
-//   - the perf ring times successful connects (net_event_t, 40 bytes) and
+//   - the perf ring times successful connects (net_event_t, 52 bytes) and
 //     groups them by "process × target address" (dport/family/daddr);
 //   - an in-kernel counter map (conn_fail_counts) accumulates failed connects
 //     (SYN_SENT leaving to non-ESTABLISHED); drained each tick via
@@ -21,6 +21,7 @@
 package tcpconn
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"sort"
@@ -38,21 +39,22 @@ import (
 // ── Types ────────────────────────────────────────────────────────────────────
 
 // NetEvent matches the packed C struct net_event_t in ebpf/headers/common.h.
-// Raw-buffer layout (40 bytes): PID(4) + CPU(4) + LatencyNs(8) + Comm(16) +
-// Dport(2) + Family(2) + Daddr(4).
+// Raw-buffer layout (52 bytes): PID(4) + CPU(4) + LatencyNs(8) + Comm(16) +
+// Dport(2) + Family(2) + Daddr(16). Daddr is a 16-byte union: host-order IPv4
+// in [0:4] (family 2, rest zero) or the full network-order IPv6 (family 10).
 type NetEvent struct {
 	PID       uint32
 	CPU       uint32
 	LatencyNs uint64
 	Comm      [16]byte
-	Dport     uint16 // target port, host order
-	Family    uint16 // 2=AF_INET, 10=AF_INET6
-	Daddr     uint32 // target IPv4, host order (IPv6: low 32 bits only)
+	Dport     uint16    // target port, host order
+	Family    uint16    // 2=AF_INET, 10=AF_INET6
+	Daddr     [16]byte  // v4 host-order in [0:4]; v6 full 16 bytes (network order)
 }
 
 const (
 	// rawEventSize must match sizeof(struct net_event_t) in common.h.
-	rawEventSize = 40
+	rawEventSize = 52
 
 	// ObjectFileName is the compiled eBPF object for the TCP probe.
 	ObjectFileName = "ebpf/probes/tcp_connect.o"
@@ -146,7 +148,7 @@ func (p *Probe) NewReader(eventsMap *ebpf.Map, bufferSize int) (*perf.Reader, er
 
 // ── Parse ────────────────────────────────────────────────────────────────────
 
-// Parse decodes a 40-byte perf raw sample into a NetEvent.
+// Parse decodes a 52-byte perf raw sample into a NetEvent.
 func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 	if len(rawSample) < rawEventSize {
 		return nil, fmt.Errorf("tcpconn: short sample: got %d bytes, want %d",
@@ -160,7 +162,7 @@ func (p *Probe) Parse(rawSample []byte) (interface{}, error) {
 	copy(e.Comm[:], rawSample[16:32])
 	e.Dport = binary.LittleEndian.Uint16(rawSample[32:34])
 	e.Family = binary.LittleEndian.Uint16(rawSample[34:36])
-	e.Daddr = binary.LittleEndian.Uint32(rawSample[36:40])
+	copy(e.Daddr[:], rawSample[36:52])
 	return e, nil
 }
 
@@ -181,7 +183,8 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 	// ── Group by (PID, target) ─────────────────────────────────────────────
 	type targetKey struct {
 		pid   uint32
-		daddr uint32
+		family uint16
+		daddr [16]byte // v4 host-order in [0:4]; v6 full network-order bytes
 		dport uint16
 	}
 	type targetEvents struct {
@@ -199,7 +202,7 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 		latUs := float64(e.LatencyNs) / 1000.0 // ns → μs
 		comm := DecodeComm(e.Comm)
 
-		key := targetKey{pid: e.PID, daddr: e.Daddr, dport: e.Dport}
+		key := targetKey{pid: e.PID, family: e.Family, daddr: e.Daddr, dport: e.Dport}
 		te, exists := targetMap[key]
 		if !exists {
 			te = &targetEvents{comm: comm, family: e.Family}
@@ -219,7 +222,7 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 		p50, p99, avg, max := metrics.ComputePercentiles(te.latencies)
 		buckets := metrics.ComputeNetBuckets(te.latencies)
 
-		data.Connects = append(data.Connects, &pb.ProcessNetConnect{
+		conn := &pb.ProcessNetConnect{
 			Pid:            int32(key.pid),
 			Comm:           te.comm,
 			TotalConnects:  int64(len(te.latencies)),
@@ -228,20 +231,33 @@ func (p *Probe) Aggregate(events []interface{}) proto.Message {
 			AvgLatencyUs:   avg,
 			MaxLatencyUs:   max,
 			LatencyBuckets: buckets,
-			TargetAddr:     key.daddr,
+			TargetAddr:     binary.LittleEndian.Uint32(key.daddr[0:4]),
 			TargetFamily:   uint32(te.family),
 			TargetPort:     uint32(key.dport),
-		})
+		}
+		if te.family == 10 { // AF_INET6: full 128-bit target (network order)
+			conn.TargetAddrV6 = key.daddr[:]
+		}
+		data.Connects = append(data.Connects, conn)
 	}
 
-	// Deterministic output for the agent table and tests.
+	// Deterministic output for the agent table and tests. v4 targets keep
+	// numeric order on the host-order uint32; v6 targets compare their full
+	// 16-byte address.
 	sort.Slice(data.Connects, func(i, j int) bool {
 		a, b := data.Connects[i], data.Connects[j]
 		if a.Pid != b.Pid {
 			return a.Pid < b.Pid
 		}
-		if a.TargetAddr != b.TargetAddr {
-			return a.TargetAddr < b.TargetAddr
+		if a.TargetFamily != b.TargetFamily {
+			return a.TargetFamily < b.TargetFamily
+		}
+		if a.TargetFamily == 2 {
+			if a.TargetAddr != b.TargetAddr {
+				return a.TargetAddr < b.TargetAddr
+			}
+		} else if cmp := bytes.Compare(a.TargetAddrV6, b.TargetAddrV6); cmp != 0 {
+			return cmp < 0
 		}
 		return a.TargetPort < b.TargetPort
 	})

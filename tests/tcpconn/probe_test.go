@@ -1,6 +1,7 @@
 package tcpconn_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -12,7 +13,7 @@ import (
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
-// makeNetSample builds a 40-byte perf raw sample mimicking the packed C struct
+// makeNetSample builds a 52-byte perf raw sample mimicking the packed C struct
 // net_event_t:
 //
 //	[0:4]   PID       (uint32 LE)
@@ -21,29 +22,42 @@ import (
 //	[16:32] Comm      (16 bytes)
 //	[32:34] Dport     (uint16 LE)
 //	[34:36] Family    (uint16 LE)
-//	[36:40] Daddr     (uint32 LE)
+//	[36:52] Daddr     (16 bytes: v4 host-order in [0:4], rest zero;
+//	                  or full v6 network-order bytes)
 func makeNetSample(pid, cpu uint32, latencyNs uint64, comm string,
-	dport uint16, family uint16, daddr uint32) []byte {
+	dport uint16, family uint16, daddr [16]byte) []byte {
 
-	buf := make([]byte, 40)
+	buf := make([]byte, 52)
 	binary.LittleEndian.PutUint32(buf[0:4], pid)
 	binary.LittleEndian.PutUint32(buf[4:8], cpu)
 	binary.LittleEndian.PutUint64(buf[8:16], latencyNs)
 	copy(buf[16:32], comm)
 	binary.LittleEndian.PutUint16(buf[32:34], dport)
 	binary.LittleEndian.PutUint16(buf[34:36], family)
-	binary.LittleEndian.PutUint32(buf[36:40], daddr)
+	copy(buf[36:52], daddr[:])
 	return buf
 }
 
 // loopbackAddr is 127.0.0.1 in host-order uint32 (the convention in net_event_t).
 const loopbackAddr = 0x7f000001
 
+// v4Addr packs a host-order IPv4 into the 16-byte daddr window (family 2);
+// the C probe only writes the low 4 bytes, leaving the rest zero.
+func v4Addr(v uint32) [16]byte {
+	var a [16]byte
+	binary.LittleEndian.PutUint32(a[0:4], v)
+	return a
+}
+
+// v6AddrV6Loopback is 2001:db8::1 in network-order bytes, as the C probe memcpys
+// ctx->daddr_v6 for AF_INET6 targets.
+var v6AddrV6Loopback = [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+
 // ── Parse ────────────────────────────────────────────────────────────────────
 
 func TestParse_NormalSample(t *testing.T) {
 	p := &tcpconn.Probe{}
-	raw := makeNetSample(1234, 3, 50_000, "curl", 443, 2, loopbackAddr)
+	raw := makeNetSample(1234, 3, 50_000, "curl", 443, 2, v4Addr(loopbackAddr))
 
 	event, err := p.Parse(raw)
 	if err != nil {
@@ -73,8 +87,8 @@ func TestParse_NormalSample(t *testing.T) {
 	if e.Family != 2 {
 		t.Errorf("Family: got %d, want 2 (AF_INET)", e.Family)
 	}
-	if e.Daddr != loopbackAddr {
-		t.Errorf("Daddr: got 0x%x, want 0x%x", e.Daddr, loopbackAddr)
+	if e.Daddr != v4Addr(loopbackAddr) {
+		t.Errorf("Daddr: got %x, want %x", e.Daddr, v4Addr(loopbackAddr))
 	}
 }
 
@@ -88,8 +102,12 @@ func TestParse_ShortSample(t *testing.T) {
 
 func TestParse_MaxValues(t *testing.T) {
 	p := &tcpconn.Probe{}
+	var maxDaddr [16]byte
+	for i := range maxDaddr {
+		maxDaddr[i] = 0xff
+	}
 	raw := makeNetSample(math.MaxUint32, math.MaxUint32, math.MaxUint64,
-		"abcdefghijklmno", math.MaxUint16, math.MaxUint16, math.MaxUint32)
+		"abcdefghijklmno", math.MaxUint16, math.MaxUint16, maxDaddr)
 
 	event, err := p.Parse(raw)
 	if err != nil {
@@ -101,8 +119,8 @@ func TestParse_MaxValues(t *testing.T) {
 		t.Errorf("expected max values, got PID=%d CPU=%d LatencyNs=%d",
 			e.PID, e.CPU, e.LatencyNs)
 	}
-	if e.Dport != math.MaxUint16 || e.Family != math.MaxUint16 || e.Daddr != math.MaxUint32 {
-		t.Errorf("expected max target values, got Dport=%d Family=%d Daddr=%d",
+	if e.Dport != math.MaxUint16 || e.Family != math.MaxUint16 || e.Daddr != maxDaddr {
+		t.Errorf("expected max target values, got Dport=%d Family=%d Daddr=%x",
 			e.Dport, e.Family, e.Daddr)
 	}
 }
@@ -124,7 +142,7 @@ func TestAggregate_Empty(t *testing.T) {
 
 func TestAggregate_SingleEvent(t *testing.T) {
 	p := &tcpconn.Probe{}
-	raw := makeNetSample(42, 0, 25_000, "test-app", 443, 2, loopbackAddr)
+	raw := makeNetSample(42, 0, 25_000, "test-app", 443, 2, v4Addr(loopbackAddr))
 	event, _ := p.Parse(raw)
 
 	msg := p.Aggregate([]interface{}{event})
@@ -173,9 +191,9 @@ func TestAggregate_MultipleTargets(t *testing.T) {
 	p := &tcpconn.Probe{}
 
 	// Same PID (1) connecting to two different targets → two rows.
-	e1, _ := p.Parse(makeNetSample(1, 0, 500, "proc-a", 80, 2, loopbackAddr))        // 127.0.0.1:80, 0.5us → 0-1ms
-	e2, _ := p.Parse(makeNetSample(1, 1, 200_000_000, "proc-a", 443, 2, 0x0a000005)) // 10.0.0.5:443, 200ms → >100ms
-	e3, _ := p.Parse(makeNetSample(2, 1, 10_000_000, "proc-b", 443, 2, 0x0a000005))  // 10.0.0.5:443, 10ms → 5-20ms
+	e1, _ := p.Parse(makeNetSample(1, 0, 500, "proc-a", 80, 2, v4Addr(loopbackAddr)))        // 127.0.0.1:80, 0.5us → 0-1ms
+	e2, _ := p.Parse(makeNetSample(1, 1, 200_000_000, "proc-a", 443, 2, v4Addr(0x0a000005))) // 10.0.0.5:443, 200ms → >100ms
+	e3, _ := p.Parse(makeNetSample(2, 1, 10_000_000, "proc-b", 443, 2, v4Addr(0x0a000005)))  // 10.0.0.5:443, 10ms → 5-20ms
 
 	msg := p.Aggregate([]interface{}{e1, e2, e3})
 	data := msg.(*pb.NetData)
@@ -223,9 +241,9 @@ func TestAggregate_MultipleTargets(t *testing.T) {
 func TestAggregate_SortedByPIDThenTarget(t *testing.T) {
 	p := &tcpconn.Probe{}
 	// Deliberately inserted out of order; result must be sorted by (pid, daddr, dport).
-	e1, _ := p.Parse(makeNetSample(2, 0, 100, "b", 443, 2, 0x0a000005))
-	e2, _ := p.Parse(makeNetSample(1, 0, 100, "a", 443, 2, 0x0a000005))
-	e3, _ := p.Parse(makeNetSample(1, 0, 100, "a", 80, 2, loopbackAddr))
+	e1, _ := p.Parse(makeNetSample(2, 0, 100, "b", 443, 2, v4Addr(0x0a000005)))
+	e2, _ := p.Parse(makeNetSample(1, 0, 100, "a", 443, 2, v4Addr(0x0a000005)))
+	e3, _ := p.Parse(makeNetSample(1, 0, 100, "a", 80, 2, v4Addr(loopbackAddr)))
 
 	data := p.Aggregate([]interface{}{e1, e2, e3}).(*pb.NetData)
 	if len(data.Connects) != 3 {
@@ -248,11 +266,68 @@ func TestAggregate_SortedByPIDThenTarget(t *testing.T) {
 	}
 }
 
+func TestAggregate_V6Target(t *testing.T) {
+	p := &tcpconn.Probe{}
+
+	// Same PID connecting to a v4 and a v6 target — each must carry its own
+	// address representation: v4 host-order uint32 in TargetAddr, full 16
+	// network-order bytes in TargetAddrV6.
+	e4, _ := p.Parse(makeNetSample(9, 0, 30_000, "proc-v6", 443, 2, v4Addr(loopbackAddr)))
+	e6, _ := p.Parse(makeNetSample(9, 0, 30_000, "proc-v6", 443, 10, v6AddrV6Loopback))
+
+	data := p.Aggregate([]interface{}{e4, e6}).(*pb.NetData)
+	if len(data.Connects) != 2 {
+		t.Fatalf("expected 2 rows (v4 + v6), got %d", len(data.Connects))
+	}
+
+	var v4row, v6row *pb.ProcessNetConnect
+	for _, c := range data.Connects {
+		if c.TargetFamily == 2 {
+			v4row = c
+		} else if c.TargetFamily == 10 {
+			v6row = c
+		}
+	}
+	if v4row == nil || v6row == nil {
+		t.Fatalf("expected both a v4 and a v6 row, got %+v", data.Connects)
+	}
+	if v4row.TargetAddr != loopbackAddr || len(v4row.TargetAddrV6) != 0 {
+		t.Errorf("v4 row: addr=0x%x want 0x%x, v6=%x want empty",
+			v4row.TargetAddr, loopbackAddr, v4row.TargetAddrV6)
+	}
+	if !bytes.Equal(v6row.TargetAddrV6, v6AddrV6Loopback[:]) {
+		t.Errorf("v6 row: TargetAddrV6=%x want %x", v6row.TargetAddrV6, v6AddrV6Loopback)
+	}
+	if v6row.TargetPort != 443 || v6row.TotalConnects != 1 {
+		t.Errorf("v6 row: port=%d count=%d, want 443/1", v6row.TargetPort, v6row.TotalConnects)
+	}
+}
+
+func TestAggregate_SortedV6ByAddress(t *testing.T) {
+	p := &tcpconn.Probe{}
+	// Two v6 targets of one process, inserted v6-loopback first but sorting on
+	// the full 16 bytes must put ::1 (leading 0x00) before 2001:db8::1 (0x20).
+	v6Loop := [16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1} // ::1
+	a, _ := p.Parse(makeNetSample(7, 0, 100, "a", 80, 10, v6AddrV6Loopback))
+	b, _ := p.Parse(makeNetSample(7, 0, 100, "a", 80, 10, v6Loop))
+
+	data := p.Aggregate([]interface{}{a, b}).(*pb.NetData)
+	if len(data.Connects) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(data.Connects))
+	}
+	if !bytes.Equal(data.Connects[0].TargetAddrV6, v6Loop[:]) {
+		t.Errorf("row 0: got %x, want ::1 %x", data.Connects[0].TargetAddrV6, v6Loop)
+	}
+	if !bytes.Equal(data.Connects[1].TargetAddrV6, v6AddrV6Loopback[:]) {
+		t.Errorf("row 1: got %x, want 2001:db8::1 %x", data.Connects[1].TargetAddrV6, v6AddrV6Loopback)
+	}
+}
+
 func TestAggregate_NullTerminatedComm(t *testing.T) {
 	p := &tcpconn.Probe{}
 
 	raw := makeNetSample(555, 0, 10_000,
-		"python\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 5432, 2, loopbackAddr)
+		"python\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 5432, 2, v4Addr(loopbackAddr))
 	event, _ := p.Parse(raw)
 
 	msg := p.Aggregate([]interface{}{event})
