@@ -136,7 +136,7 @@ Python Agent (维护 60s 上下文)
 - **Phase 3:** 加入内存探针（直接回收延迟 + 页分配计数），诊断 OOM 和内存泄漏 ✅
 - **Phase 4:** 加入网络探针（TCP 建连延迟），定位网络瓶颈 ✅
 - Phase 5: Agent 动态生成 eBPF 探针代码
-- **GPU 训练监视轨道（G1-G4，横切）:** 以训练系统为目标的多维监视，NVML + eBPF uprobe + DCGM（详见第十一节）
+- **GPU 训练监视轨道（G1-G4，横切）:** 以训练系统为目标的多维监视，NVML + eBPF uprobe + DCGM（详见第十三节）
 
 ---
 
@@ -908,14 +908,44 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 
 ### 11.3 后续方向
 
-1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）
-2. 统一 proto 支持多探针类型（oneof）
+1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）✅ 已由 Phase 5 落地
+2. 统一 proto 支持多探针类型（oneof）✅ 已由 Phase 5 落地
 3. 更完善的错误处理和重连机制
 4. 网络维度细化：连接失败计数 / 目标地址维度（读 dport/daddr，与 per-process 并存）
 
 ---
 
-## 十二、GPU 训练系统监视（横切轨道 G1-G4）
+## 十二、Phase 5 落地状态（主动异常告警 + proto oneof）
+
+**Phase 5 已完成**，闭环为：daemon 每聚合 tick 用 `alerting` 检测器评估快照 → 维度「正常→异常」「异常→恢复」两个转换点主动广播中文告警 → gRPC 流改为 `ServerMessage` oneof 信封（`snapshot` | `alert`）→ Python subscriber 解包并触发 `on_alert` → 打印横幅 +（默认开启）后台自动诊断。这落地了 Phase 2/3/4 后续方向里反复出现的两个优先级：**主动告警**（daemon → agent，无需用户提问）与 **proto oneof**。
+
+### 12.1 关键实现
+
+- **proto oneof** `daemon/api/agent.proto`：`StreamMetrics` 从 `stream MetricsSnapshot` 改为 `stream ServerMessage`；`ServerMessage{ oneof payload { snapshot | alert } }`。`MetricsSnapshot` 本体不动（oneof 只在流信封上，四个维度字段 1/10/11/12/13 不变）。
+- **告警消息** `Alert`：timestamp / dimension / severity（目前只用 `warning`，字段预留升级） / recovered（true=恢复告警，无进程明细） / message（daemon 预构建中文摘要）+ `repeated AlertProcess`（pid/comm/count/p99/max，µs 单位）。
+- **检测器** `daemon/pkg/alerting/detector.go`：`Config{ThresholdUs, MinSamples}`，四维阈值 io/mem/net >100ms、cpu >5ms（sched 兜底桶）；**mem 特意取 100ms** 对应提示词"直接回收 >100ms → 深度回收"，**不是** mem 桶的 >1s 兜底（注释已写明防止后人"修"错）；MinSamples io/cpu/mem=3、net=1（建连稀疏，单次慢连接即有诊断意义）。状态机只报两个转换点，持续异常去抖。
+- **订阅者注册表** `daemon/cmd/main.go`：`metricsServer` 新增 `register/unregister/Broadcast`（buffered(16) 通道，非阻塞投递，慢消费者丢告警不阻塞 tick；register/unregister 与 Broadcast 同锁 → 无 send-on-closed 竞态）；`StreamMetrics` 重写为 select 循环（首帧立即发送 + 按 interval 推快照 + 转发告警），空快照仍包 `ServerMessage_Snapshot` 心跳（Python `HasField('snapshot')` 契约不变）。
+- **Python subscriber** `agent/grpc_client/subscriber.py`：`_receive` 用 `HasField` 分支解包 snapshot / alert；**`_history` 只存解包后的 `MetricsSnapshot`**（存 ServerMessage 会破坏 `get_formatted_net` 的 `HasField('net')` 与 `timestamp_unix_ns`）；新增 `on_alert` 回调（锁外调用）+ `format_alert` 横幅（🔔 SysGent 主动告警 + top 进程表，µs 单位）。
+- **Agent 自动诊断** `agent/main.py`：内层工具循环抽成 `run_diagnosis(query, conversation, client, model, tools, subscriber)` —— REPL 传共享 `messages`（保留多轮上下文），告警路径传新建 `[system, user]`（不污染 REPL 对话）；`handle_alert` 在 `start_streaming` **之前**注册，打印横幅后（`ALERT_AUTO_DIAGNOSE` 默认开，可关）单飞锁防告警风暴、后台线程跑自动诊断；恢复告警只打印不诊断。
+- **单测** `tests/alerting/detector_test.go`：转换 / 持续去抖 / 恢复 / MinSamples 不足 / top-3 排序 / 空快照 / 维度消失触发恢复 / `-race` 并发。
+
+### 12.2 设计取舍
+
+- **告警语义**：daemon 只负责「阈值越界」检测与中文摘要，**诊断**交给 agent 的 LLM（用户已确认"自动诊断 + 横幅"）。告警是推送事件，不写入 60s 历史窗口，避免污染统计。
+- **去抖**：转换点触发 = 每个异常 episode 一条告警，避免每秒刷屏；daemon 重启会重置状态，仍异常的维度会重新发一条异常告警（可接受）。
+- **阈值严格大于**（`P99 > threshold`）：对齐 `computeBuckets` 的 `lat <= Limit` 语义，兜底桶阈值恰好命中上限之外。
+- **`_history` 只存 snapshot**：oneof 解包在 subscriber 层完成，下游 formatter 无需感知信封。
+- **net MinSamples=1**：建连本就稀疏，一次 >100ms 的慢连接已够诊断信号；io/cpu/mem 需 3 样本挡单 tick 毛刺。
+
+### 12.3 后续方向
+
+1. GPU 训练监视轨道（G1-G4，见第十三节）
+2. 告警分级：critical 支持（`severity` 字段已预留）、连接失败 / 目标地址维度告警
+3. 更完善的错误处理和重连机制
+
+---
+
+## 十三、GPU 训练系统监视（横切轨道 G1-G4）
 
 > 独立于 Phase 2-5 的横切轨道。以「GPU 训练系统」为整体目标，一次性横跨 GPU / 数据管线 / 磁盘 IO 三个维度。
 
