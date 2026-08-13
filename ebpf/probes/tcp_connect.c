@@ -18,8 +18,8 @@
  *     drained by the daemon each tick — see the CounterProbe path in Go).
  * Each event also carries the connect target (dport/family/daddr), read from
  * the tracepoint ctx at the ESTABLISHED transition, so the agent can group
- * latency by "process × target address". daddr is u32 — IPv6 targets only
- * preserve the low 32 bits (documented limitation).
+ * latency by "process × target address". daddr is a 16-byte union: host-order
+ * IPv4 in v4, or the full 128-bit IPv6 (network order bytes) in v6.
  *
  * pid/comm are captured at the SYN_SENT transition — where current task IS
  * the process that called connect() — and stored in the map value, because
@@ -52,10 +52,10 @@ typedef __u32 u32;
  *   offset:20 newstate (4)
  *   offset:24 sport (2), 26 dport (2)
  *   offset:28 family (2), 30 protocol (1, +1 pad)
- *   offset:32 saddr (4), 36 daddr (4)
- * sport/dport/family/protocol/saddr/daddr are read; saddr/daddr are __u32
- * (NOT u64 — an earlier revision misdeclared them; harmless while unread,
- * but wrong now that dport/daddr feed the emitted event). */
+ *   offset:32 saddr (4), 36 daddr (4), 40 saddr_v6 (16), 56 daddr_v6 (16)
+ * sport/dport/family/protocol/saddr/daddr/daddr_v6 are read; saddr/daddr are
+ * __u32 (NOT u64 — an earlier revision misdeclared them), and the v6 arrays are
+ * __u8[16] copied raw (network order) for full IPv6 targets. */
 struct inet_sock_set_state_ctx {
     __u16 common_type;
     __u8  common_flags;
@@ -71,6 +71,8 @@ struct inet_sock_set_state_ctx {
     __u16 protocol;    /* offset 30 (real __u8 + 1 pad byte; u16 read keeps existing behaviour) */
     __u32 saddr;       /* offset 32 */
     __u32 daddr;       /* offset 36 */
+    __u8 saddr_v6[16]; /* offset 40 */
+    __u8 daddr_v6[16]; /* offset 56 */
 } __attribute__((packed));
 
 /* ===== In-flight connect start ===== */
@@ -88,11 +90,14 @@ _Static_assert(sizeof(struct conn_start_t) == 28, "conn_start_t must be 28 bytes
  * The daemon reads this map each aggregation tick (CounterProbe path) — same
  * pattern as mem_alloc.c's alloc_counts — so per-window failure counts are
  * exposed without flooding the perf ring. pid/comm are the connecting process
- * captured at SYN_SENT (the failure transition runs in softirq context). */
+ * captured at SYN_SENT (the failure transition runs in softirq context).
+ * NOT packed: count (u64) at offset 0 and comm[16] at offset 8 are naturally
+ * aligned, so the layout is identical, and dropping packed lets clang confirm
+ * the (kernel-aligned) map value can be addressed atomically. */
 struct conn_fail_count_t {
     u64 count;      /* offset 0, size 8  — failed connects since last drain */
     char comm[16];  /* offset 8, size 16 — connecting process name          */
-} __attribute__((packed));
+};
 _Static_assert(sizeof(struct conn_fail_count_t) == 24, "conn_fail_count_t must be 24 bytes");
 
 /* ===== Maps ===== */
@@ -169,11 +174,16 @@ int trace_conn_state(struct inet_sock_set_state_ctx *ctx)
              * ntohs() to sport/dport (so dport is ALREADY host order — do NOT
              * bswap16 it, the double swap shows up as a wrong port), while
              * saddr/daddr are copied raw in network byte order and must be
-             * bswapped (daddr is u32, so IPv6 targets keep only their low 32
-             * bits). __builtin_bswap keeps the vendored bpf_helpers.h minimal. */
+             * bswapped; the v6 arrays are copied as-is (network order bytes).
+             * __builtin_bswap keeps the vendored bpf_helpers.h minimal. */
             event.dport = ctx->dport;
             event.family = ctx->family;
-            event.daddr = __builtin_bswap32(ctx->daddr);
+            if (ctx->family == 10) { /* AF_INET6: full 128-bit target */
+                __builtin_memcpy(event.daddr.v6, ctx->daddr_v6,
+                                 sizeof(event.daddr.v6));
+            } else { /* AF_INET: host-order IPv4 in the low 4 bytes */
+                event.daddr.v4 = __builtin_bswap32(ctx->daddr);
+            }
 
             bpf_perf_event_output(ctx, &tcp_events, BPF_F_CURRENT_CPU,
                                   &event, sizeof(event));
@@ -185,10 +195,15 @@ int trace_conn_state(struct inet_sock_set_state_ctx *ctx)
             struct conn_fail_count_t *cnt =
                 bpf_map_lookup_elem(&conn_fail_counts, &pid);
             if (cnt != NULL) {
-                /* Non-atomic RMW, same as mem_alloc.c's alloc_counts: under
-                 * concurrency the count may slightly under-read, which the
-                 * agent prompt documents as an order-of-magnitude figure. */
-                cnt->count++;
+                /* Atomic increment so two concurrent failures for the same
+                 * process can't lose an update. The daemon's read-then-delete
+                 * drain can still race with a just-after-read increment, so
+                 * the count stays an order-of-magnitude figure (documented in
+                 * the agent prompt). count is at offset 0 of the map value,
+                 * which the kernel aligns to 8 bytes — the cast silences
+                 * clang's packed-member-address warning without changing the
+                 * (aligned) address. */
+                __sync_fetch_and_add((unsigned long long *)&cnt->count, 1);
             } else {
                 struct conn_fail_count_t nv = {};
                 nv.count = 1;

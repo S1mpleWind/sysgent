@@ -164,9 +164,13 @@ int trace_page_alloc(struct page_alloc_ctx *ctx)
 
     struct alloc_count_t *v = bpf_map_lookup_elem(&alloc_counts, &pid);
     if (v != NULL) {
-        /* Non-atomic read-modify-write: concurrent updates on different CPUs
-         * can be lost, slightly undercounting. Diagnostic-scale, acceptable. */
-        v->count++;
+        /* Atomic increment so concurrent allocations on different CPUs can't
+         * lose an update. The daemon's read-then-delete drain can still race
+         * with a just-after-read increment, so the count stays a diagnostic
+         * magnitude figure (documented in the agent prompt). count is at
+         * offset 0 of the map value, which the kernel aligns to 8 bytes — the
+         * cast silences clang's packed-member-address warning. */
+        __sync_fetch_and_add((unsigned long long *)&v->count, 1);
         return 0;
     }
 
