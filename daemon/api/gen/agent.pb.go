@@ -155,7 +155,7 @@ type Alert struct {
 	state           protoimpl.MessageState `protogen:"open.v1"`
 	TimestampUnixNs int64                  `protobuf:"varint,1,opt,name=timestamp_unix_ns,json=timestampUnixNs,proto3" json:"timestamp_unix_ns,omitempty"`
 	Dimension       string                 `protobuf:"bytes,2,opt,name=dimension,proto3" json:"dimension,omitempty"`  // "io" | "cpu" | "mem" | "net"
-	Severity        string                 `protobuf:"bytes,3,opt,name=severity,proto3" json:"severity,omitempty"`    // "warning" | "critical"（目前只用 warning，字段预留升级）
+	Severity        string                 `protobuf:"bytes,3,opt,name=severity,proto3" json:"severity,omitempty"`    // "warning" | "critical"（P99 超临界阈值 ⇒ critical）
 	Recovered       bool                   `protobuf:"varint,4,opt,name=recovered,proto3" json:"recovered,omitempty"` // true=恢复告警(无进程明细)；false=异常告警
 	Message         string                 `protobuf:"bytes,5,opt,name=message,proto3" json:"message,omitempty"`      // daemon 预构建的中文摘要
 	Processes       []*AlertProcess        `protobuf:"bytes,6,rep,name=processes,proto3" json:"processes,omitempty"`  // 按 P99 降序的 top-3 违规进程
@@ -841,7 +841,7 @@ func (x *ProcessReclaimData) GetLatencyBuckets() map[string]int64 {
 
 // ProcessAllocData 描述单个进程在聚合窗口内的页分配次数。
 // 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
-// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+// 递增本身原子，但与 daemon 读后删并发时新事件可能落入下一个窗口，作量级参考。
 type ProcessAllocData struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Pid           int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"` // TGID(进程 id)
@@ -972,9 +972,10 @@ type ProcessNetConnect struct {
 	AvgLatencyUs   float64                `protobuf:"fixed64,6,opt,name=avg_latency_us,json=avgLatencyUs,proto3" json:"avg_latency_us,omitempty"`                                                                              // 平均建连延迟，微秒
 	MaxLatencyUs   float64                `protobuf:"fixed64,7,opt,name=max_latency_us,json=maxLatencyUs,proto3" json:"max_latency_us,omitempty"`                                                                              // 最大建连延迟，微秒
 	LatencyBuckets map[string]int64       `protobuf:"bytes,8,rep,name=latency_buckets,json=latencyBuckets,proto3" json:"latency_buckets,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"varint,2,opt,name=value"` // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
-	TargetAddr     uint32                 `protobuf:"varint,9,opt,name=target_addr,json=targetAddr,proto3" json:"target_addr,omitempty"`                                                                                       // 目标 IPv4 地址，主机序；IPv6 仅取低 32 位(文档化限制)
+	TargetAddr     uint32                 `protobuf:"varint,9,opt,name=target_addr,json=targetAddr,proto3" json:"target_addr,omitempty"`                                                                                       // 目标 IPv4 地址，主机序（family==2 时有效）
 	TargetFamily   uint32                 `protobuf:"varint,10,opt,name=target_family,json=targetFamily,proto3" json:"target_family,omitempty"`                                                                                // 地址族：2=AF_INET, 10=AF_INET6
 	TargetPort     uint32                 `protobuf:"varint,11,opt,name=target_port,json=targetPort,proto3" json:"target_port,omitempty"`                                                                                      // 目标端口，主机序
+	TargetAddrV6   []byte                 `protobuf:"bytes,12,opt,name=target_addr_v6,json=targetAddrV6,proto3" json:"target_addr_v6,omitempty"`                                                                               // 目标 IPv6 地址，完整 16 字节(网络序；family==10 时有效)
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -1086,9 +1087,16 @@ func (x *ProcessNetConnect) GetTargetPort() uint32 {
 	return 0
 }
 
+func (x *ProcessNetConnect) GetTargetAddrV6() []byte {
+	if x != nil {
+		return x.TargetAddrV6
+	}
+	return nil
+}
+
 // ProcessNetFailure 描述单个进程在聚合窗口内的失败建连次数。
 // 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
-// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+// 递增本身原子，但与 daemon 读后删并发时新失败可能落入下一个窗口，作量级参考。
 type ProcessNetFailure struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Pid            int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"` // TGID(进程 id)
@@ -1232,7 +1240,7 @@ const file_agent_proto_rawDesc = "" +
 	"allocCount\"u\n" +
 	"\aNetData\x124\n" +
 	"\bconnects\x18\x01 \x03(\v2\x18.agent.ProcessNetConnectR\bconnects\x124\n" +
-	"\bfailures\x18\x02 \x03(\v2\x18.agent.ProcessNetFailureR\bfailures\"\xf9\x03\n" +
+	"\bfailures\x18\x02 \x03(\v2\x18.agent.ProcessNetFailureR\bfailures\"\x9f\x04\n" +
 	"\x11ProcessNetConnect\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
 	"\x04comm\x18\x02 \x01(\tR\x04comm\x12%\n" +
@@ -1247,7 +1255,8 @@ const file_agent_proto_rawDesc = "" +
 	"\rtarget_family\x18\n" +
 	" \x01(\rR\ftargetFamily\x12\x1f\n" +
 	"\vtarget_port\x18\v \x01(\rR\n" +
-	"targetPort\x1aA\n" +
+	"targetPort\x12$\n" +
+	"\x0etarget_addr_v6\x18\f \x01(\fR\ftargetAddrV6\x1aA\n" +
 	"\x13LatencyBucketsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\x03R\x05value:\x028\x01\"b\n" +

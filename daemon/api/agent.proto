@@ -31,7 +31,7 @@ message ServerMessage {
 message Alert {
   int64 timestamp_unix_ns = 1;
   string dimension = 2;    // "io" | "cpu" | "mem" | "net"
-  string severity = 3;     // "warning" | "critical"（目前只用 warning，字段预留升级）
+  string severity = 3;     // "warning" | "critical"（P99 超临界阈值 ⇒ critical）
   bool recovered = 4;      // true=恢复告警(无进程明细)；false=异常告警
   string message = 5;      // daemon 预构建的中文摘要
   repeated AlertProcess processes = 6;  // 按 P99 降序的 top-3 违规进程
@@ -131,7 +131,7 @@ message ProcessReclaimData {
 
 // ProcessAllocData 描述单个进程在聚合窗口内的页分配次数。
 // 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
-// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+// 递增本身原子，但与 daemon 读后删并发时新事件可能落入下一个窗口，作量级参考。
 message ProcessAllocData {
   int32 pid = 1;                    // TGID(进程 id)
   string comm = 2;
@@ -165,14 +165,15 @@ message ProcessNetConnect {
   map<string, int64> latency_buckets = 8;
   // 建连延迟分桶，如 {"0-1ms": 8, "1-5ms": 3, "5-20ms": 1, "20-100ms": 0, ">100ms": 0}
 
-  uint32 target_addr = 9;           // 目标 IPv4 地址，主机序；IPv6 仅取低 32 位(文档化限制)
+  uint32 target_addr = 9;           // 目标 IPv4 地址，主机序（family==2 时有效）
   uint32 target_family = 10;        // 地址族：2=AF_INET, 10=AF_INET6
   uint32 target_port = 11;          // 目标端口，主机序
+  bytes  target_addr_v6 = 12;       // 目标 IPv6 地址，完整 16 字节(网络序；family==10 时有效)
 }
 
 // ProcessNetFailure 描述单个进程在聚合窗口内的失败建连次数。
 // 计数在内核 map 里就地累加(不经 perf ring)，daemon 每 tick 读出后清零；
-// 并发下读改写非原子，数值略偏低，作量级参考而非精确值。
+// 递增本身原子，但与 daemon 读后删并发时新失败可能落入下一个窗口，作量级参考。
 message ProcessNetFailure {
   int32 pid = 1;                    // TGID(进程 id)
   string comm = 2;
