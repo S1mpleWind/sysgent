@@ -884,11 +884,11 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 
 ---
 
-## 十、Phase 4 落地状态（网络探针 / TCP 建连延迟）
+## 十一、Phase 4 落地状态（网络探针 / TCP 建连延迟）
 
 **Phase 4 已完成**，闭环为：`sock:inet_sock_set_state` 探针 → daemon 聚合 → gRPC `net` 维度 → Agent `query_net_connect_latency` 工具 → CPU-bound / IO-bound / 内存受限 / **网络瓶颈**诊断。
 
-### 10.1 关键实现
+### 11.1 关键实现
 
 - **eBPF 探针** `ebpf/probes/tcp_connect.c`：单条 tracepoint 程序（手动布局，无 vmlinux.h）。`connect()` 使 socket CLOSED→SYN_SENT 时把 `{start_ns, pid, comm}` 记入 `conn_starts` HASH map（**key = skaddr/socket 指针 u64**）；SYN_SENT→ESTABLISHED 时算握手耗时（SYN 发出→建连完成 = 客户端感知的 RTT + 服务端处理），经 `tcp_events` PERF_EVENT_ARRAY 输出 `net_event_t`（32 字节，布局同 sched/mem）。SYN_SENT 离开到任何其他状态（失败/超时/取消）只删 map 项，**不统计失败连接**。
 - **软中断上下文正确性**：ESTABLISHED 事件在 softirq 处理 SYN-ACK，此刻 `bpf_get_current_pid_tgid()` 可能不是建连进程 —— 故 pid/comm 在 **SYN_SENT 时刻**（一定是调用 `connect()` 的进程）捕获存入 map value，事件携带 value 里的 pid/comm。这是本探针与前三维（全部事件态读 current）的关键差异。
@@ -899,14 +899,14 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 - **Go 探针包** `daemon/pkg/tcpconn`：实现 `probe.Probe`（Load/Parse/Aggregate）。`Aggregate` 按 PID(TGID) 分组 → `*pb.NetData`；空返回 nil。
 - **Agent**：新增 `query_net_connect_latency` 工具 + `get_formatted_net()` 格式化；系统提示词加入网络维度方法论（建连延迟集中于 0-1ms → 网络健康；P99 落入 >100ms 桶 → RTT/丢包；某进程持续高建连延迟 → 目标网络慢；高建连延迟 + CPU/IO/内存均正常 → 网络瓶颈）。
 
-### 10.2 设计取舍
+### 11.2 设计取舍
 
 - **仅 per-process，不读端口/地址**：探针不读 sport/dport/saddr/daddr 字段（ctx 结构仅记录布局），聚合粒度与 IO/内存一致（TGID）。无法区分同一进程连的哪个目标 —— 若某进程建连延迟高只能定位到进程，再靠外部手段（ss/抓包）细化目标。
 - **不统计失败连接**：SYN_SENT→非 ESTABLISHED 只清 map，避免误把「主动放弃」当失败；诊断盲区（connection refused / connect timeout）留待后续。
 - **skaddr 作 key**：socket 两次状态迁移上下文不同，只能靠 socket 指针配对；map 满（10240 并发连接）时新连接覆盖旧项，旧连接完成后查不到 start 直接丢弃（与 block_io 满 map 丢请求同类近似）。
 - **空闲系统 net 表为空**：无建连即无数据，这与 alloc_counts（大流常有）不同 —— 空表是正常信号，提示词已要求不要误报；验证需显式制造建连（curl / python socket）。
 
-### 10.3 后续方向
+### 11.3 后续方向
 
 1. Agent 主动异常检测推送模式（daemon → agent 无用户提问推告警）
 2. 统一 proto 支持多探针类型（oneof）
@@ -915,7 +915,7 @@ dd if=/dev/sda of=/dev/null bs=1M count=500
 
 ---
 
-## 十一、GPU 训练系统监视（横切轨道 G1-G4）
+## 十二、GPU 训练系统监视（横切轨道 G1-G4）
 
 > 独立于 Phase 2-5 的横切轨道。以「GPU 训练系统」为整体目标，一次性横跨 GPU / 数据管线 / 磁盘 IO 三个维度。
 
