@@ -23,14 +23,18 @@ _WATCHDOG_INTERVAL_SEC = 5.0
 
 
 def _format_target(proc) -> str:
-    """Render a connect's target address from the host-order uint32.
+    """Render a connect's target address.
 
-    target_addr is the target IPv4 address (host order); for IPv6 targets the
-    eBPF probe only preserves the low 32 bits, so annotate those rows to keep
-    the agent honest about the limitation instead of implying a full address.
+    v4 targets use the host-order uint32 in ``target_addr``; v6 targets use the
+    full 16-byte ``target_addr_v6`` (network order) when present — rendered with
+    ``inet_ntop`` so the whole 128-bit address shows. The low-32-bit annotated
+    fallback stays for rows produced by an older daemon that predates the v6
+    field.
     """
+    if proc.target_family == 10 and len(proc.target_addr_v6) == 16:
+        return socket.inet_ntop(socket.AF_INET6, bytes(proc.target_addr_v6))
     addr = socket.inet_ntoa(struct.pack(">I", proc.target_addr))
-    if proc.target_family == 10:  # AF_INET6 → only low 32 bits captured
+    if proc.target_family == 10:  # AF_INET6 but no v6 payload → old daemon
         return f"{addr} [v6低32位]"
     return addr
 

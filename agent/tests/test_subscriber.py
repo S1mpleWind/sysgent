@@ -188,15 +188,35 @@ def test_format_target_ipv4():
     class P:
         target_addr = 0x7F000001
         target_family = 2
+        target_addr_v6 = b""
     assert _format_target(P()) == "127.0.0.1"
 
 
 def test_format_target_ipv6_annotated():
+    # No v6 payload (daemon predates the target_addr_v6 field) → low-32 fallback.
     class P:
         target_addr = 0x0100000A  # low 32 bits only
         target_family = 10  # AF_INET6
+        target_addr_v6 = b""
     assert "1.0.0.10" in _format_target(P())
     assert "[v6低32位]" in _format_target(P())
+
+
+def test_format_target_ipv6_full():
+    # Full 16-byte network-order v6 → rendered via inet_ntop, no low-32 marker.
+    class P:
+        target_addr = 0x0100000A  # ignored when v6 payload present
+        target_family = 10  # AF_INET6
+        target_addr_v6 = bytes.fromhex("20010db8000000000000000000000001")  # 2001:db8::1
+    assert _format_target(P()) == "2001:db8::1"
+
+
+def test_format_target_ipv6_full_loopback():
+    class P:
+        target_addr = 0
+        target_family = 10
+        target_addr_v6 = bytes([0] * 15 + [1])  # ::1
+    assert _format_target(P()) == "::1"
 
 
 # ── Alert banner ───────────────────────────────────────────────────────────────
