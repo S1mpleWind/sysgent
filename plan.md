@@ -1015,3 +1015,38 @@ Go daemon 聚合器 ── 时间对齐 + 合并 ──→ 单条 gRPC 流（Met
 - 至少一块 NVIDIA GPU（A100/H100 或消费级 3090/4090 均可起步）
 - 多卡/NCCL 测试需 DCGM（`dcgm-exporter`）
 - uprobe 探针编译需在 CUDA 环境下验证符号名
+## 十四、Phase 6 落地状态（告警分级 + 网络细化 + 健壮性 + 测试/开发流程）
+
+在 Phase 5 全闭环基础上完成四项工作：告警分级（critical）、网络维度细化（失败计数 + 目标地址分组）、守护进程与代理的健壮性加固、测试与开发流程（Go 集成测试 + pytest + make test 目标 + README）。分支 `phase6`，共 11 个提交，全部署名 `S1mpleWind <ivonjiao@gmail.com>`。
+
+### 14.1 告警分级
+
+- `alerting.Config` 新增 `CriticalThresholdUs`（0 = 禁用）。`DefaultConfig()` 每维补临界阈值：io 100ms→1s、cpu 5ms→50ms、mem 100ms→1s、net 100ms→1s。
+- 分级语义：按 P99 最高的违规进程定级 —— `offenders[0].P99Us > CriticalThresholdUs` ⇒ `critical`，否则 `warning`；恢复告警恒为 `warning`。critical 消息前缀「⚠️ 严重：」。
+- 因为临界阈值 > 告警阈值，超临界的进程必然是排序后的第一违规者，故「任一违规进程超临界」即定级 critical（测试 `TopOffenderDecides` 固化该语义）；样本数不足的进程在定级前已被过滤，不会影响定级。
+- 阈值是产品默认值，集中在 `DefaultConfig()`，一处可调。
+
+### 14.2 网络维度细化（失败计数 + 目标地址分组）
+
+- `net_event_t` 32→40 字节：`[32:34] dport`、`[34:36] family`、`[36:40] daddr`（全部主机序）。ESTABLISHED 分支直接从 tracepoint ctx 读 `dport/family/daddr`（同一 socket 状态迁移事件），`conn_start_t`（28B，纯内核 map 值）无需扩大。
+- 失败计数走第三个 `CounterProbe` 路径（镜像 memalloc `alloc_counts`）：`conn_fail_counts` HASH map（key TGID → 24B `{count, comm}`），SYN_SENT 离开到非 ESTABLISHED 时用 conn_starts 里存的 pid/comm（softirq 上下文不能读当前任务）就地累加，daemon 每 tick 读后删。
+- Go 聚合键从 `PID` 改为 `(PID, Daddr, Dport)`：同进程连不同目标 → 多行 `ProcessNetConnect`，各带 `target_addr/family/port`。daemon ticker 对 perf 路径的 `connects` 与 counter 路径的 `failures` 做**子字段合并**（非整体覆盖），否则 counter 循环会清掉 perf 的建连行。
+- Python `get_formatted_net` 连接表新增「目标地址 / 端口」列（IPv4 用 `inet_ntoa`；family==10 标注 `[v6低32位]`），失败连接仅非空时渲染「**失败建连计数**」小节；窗口回扫取最近有数据的快照。
+
+### 14.3 健壮性
+
+- **daemon**：探针加载失败降级（`enabled=false`，不杀 daemon，其余维度照常）；`Serve` 对 `ErrServerStopped` 不再 `log.Fatalf`（优雅关闭）；`runReader` 连续读错误退避（10 次后 100ms→1s 上限）+ `maxBufferedEvents=100_000` 有界缓冲 + 节流日志；ticker/reader/handler 均 panic-recover；`grpc.NewServer` 开启 keepalive（30s/10s + enforcement 5s）释放挂死流；loader 两条提前 return 路径补关 links、BTF 检查改为无条件。
+- **agent**：LLM `create` 加 `timeout=LLM_TIMEOUT`（默认 60s，挂死端点解阻塞且单飞锁 finally 释放）；`execute_tool` 包 try/except 把错误写进 tool 结果；channel 开启 keepalive；**陈旧流 watchdog**（`_last_recv` + 20s 阈值，`_replace_channel` 锁内换 stub、锁外 close 旧 channel 解除阻塞的 iterator → 走既有重连循环）修掉「daemon 存活但停发时 `_connected` 永久为 True」；`on_alert` 回调异常隔离（不误判为流错误）；REPL 退出调 `subscriber.stop()`。
+
+### 14.4 测试与开发流程
+
+- **Go**：新 `daemon/cmd/main_test.go`（package main）—— 订阅注册表单测（非阻塞 Broadcast、unregister 后不 panic）+ bufconn 内存 gRPC 集成测试（首帧快照心跳、SetSnapshot 下一 tick 送达、Broadcast alert 送达、ctx 取消后 handler 返回并 unregister）；alerting critical 单测 6 个；tcpconn 目标分组 + `BuildFailuresProto` 单测；object_spec 同步校验 `conn_fail_counts` map 规格。`make test-go-race` 全绿。
+- **Python**：`agent/tests/` 四个 pytest 文件（formatters/tools/run_diagnosis/reconnect，27 例）+ `pytest.ini`（`pythonpath=.`）+ `agent/requirements-dev.txt`（pytest）。
+- **Makefile**：新增 `test / test-go / test-go-race / test-py / lint / cover / proto-check` 目标；`make test` 依赖 `build-ebpf` 让 object_spec 测试真正跑起来。gofmt 修掉 4 个既有测试文件的注释对齐漂移。
+- **README.md**：架构、快速开始、测试工作流、已知限制。**不加 CI**（项目决定），本地 `make test` 为唯一把关。
+
+### 14.5 遗留限制
+
+- **IPv6 目标地址仅低 32 位**：`daddr` 是 u32，IPv6 目标只能取低 32 位（已文档化：代码注释 + 提示词 + 本段）。
+- **失败计数是量级参考**：`conn_fail_count` 内核累加与 daemon 读后删并发，数值略偏低；提示词注明为窗口内实测参考。
+- **net_event_t 40B 是 C↔Go 锁步约束**：改动需同步 `common.h`、`tcpconn` 的 `rawEventSize` 与 offsets、object_spec 测试。
