@@ -39,7 +39,7 @@ class MetricsStub:
         self.StreamMetrics = channel.unary_stream(
                 '/agent.Metrics/StreamMetrics',
                 request_serializer=agent__pb2.StreamRequest.SerializeToString,
-                response_deserializer=agent__pb2.MetricsSnapshot.FromString,
+                response_deserializer=agent__pb2.ServerMessage.FromString,
                 _registered_method=True)
 
 
@@ -49,8 +49,8 @@ class MetricsServicer:
     """
 
     def StreamMetrics(self, request, context):
-        """服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
-        未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
+        """服务端流式推送。每条 ServerMessage 要么是一个指标快照（包含一个或多个
+        探针维度的聚合数据），要么是一条主动异常告警（无需客户端提问）。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -62,7 +62,7 @@ def add_MetricsServicer_to_server(servicer, server):
             'StreamMetrics': grpc.unary_stream_rpc_method_handler(
                     servicer.StreamMetrics,
                     request_deserializer=agent__pb2.StreamRequest.FromString,
-                    response_serializer=agent__pb2.MetricsSnapshot.SerializeToString,
+                    response_serializer=agent__pb2.ServerMessage.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -93,7 +93,7 @@ class Metrics:
             target,
             '/agent.Metrics/StreamMetrics',
             agent__pb2.StreamRequest.SerializeToString,
-            agent__pb2.MetricsSnapshot.FromString,
+            agent__pb2.ServerMessage.FromString,
             options,
             channel_credentials,
             insecure,

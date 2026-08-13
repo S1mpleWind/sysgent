@@ -26,9 +26,9 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type MetricsClient interface {
-	// 服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
-	// 未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
-	StreamMetrics(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[MetricsSnapshot], error)
+	// 服务端流式推送。每条 ServerMessage 要么是一个指标快照（包含一个或多个
+	// 探针维度的聚合数据），要么是一条主动异常告警（无需客户端提问）。
+	StreamMetrics(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ServerMessage], error)
 }
 
 type metricsClient struct {
@@ -39,13 +39,13 @@ func NewMetricsClient(cc grpc.ClientConnInterface) MetricsClient {
 	return &metricsClient{cc}
 }
 
-func (c *metricsClient) StreamMetrics(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[MetricsSnapshot], error) {
+func (c *metricsClient) StreamMetrics(ctx context.Context, in *StreamRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ServerMessage], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	stream, err := c.cc.NewStream(ctx, &Metrics_ServiceDesc.Streams[0], Metrics_StreamMetrics_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
-	x := &grpc.GenericClientStream[StreamRequest, MetricsSnapshot]{ClientStream: stream}
+	x := &grpc.GenericClientStream[StreamRequest, ServerMessage]{ClientStream: stream}
 	if err := x.ClientStream.SendMsg(in); err != nil {
 		return nil, err
 	}
@@ -56,15 +56,15 @@ func (c *metricsClient) StreamMetrics(ctx context.Context, in *StreamRequest, op
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type Metrics_StreamMetricsClient = grpc.ServerStreamingClient[MetricsSnapshot]
+type Metrics_StreamMetricsClient = grpc.ServerStreamingClient[ServerMessage]
 
 // MetricsServer is the server API for Metrics service.
 // All implementations must embed UnimplementedMetricsServer
 // for forward compatibility.
 type MetricsServer interface {
-	// 服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
-	// 未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
-	StreamMetrics(*StreamRequest, grpc.ServerStreamingServer[MetricsSnapshot]) error
+	// 服务端流式推送。每条 ServerMessage 要么是一个指标快照（包含一个或多个
+	// 探针维度的聚合数据），要么是一条主动异常告警（无需客户端提问）。
+	StreamMetrics(*StreamRequest, grpc.ServerStreamingServer[ServerMessage]) error
 	mustEmbedUnimplementedMetricsServer()
 }
 
@@ -75,7 +75,7 @@ type MetricsServer interface {
 // pointer dereference when methods are called.
 type UnimplementedMetricsServer struct{}
 
-func (UnimplementedMetricsServer) StreamMetrics(*StreamRequest, grpc.ServerStreamingServer[MetricsSnapshot]) error {
+func (UnimplementedMetricsServer) StreamMetrics(*StreamRequest, grpc.ServerStreamingServer[ServerMessage]) error {
 	return status.Error(codes.Unimplemented, "method StreamMetrics not implemented")
 }
 func (UnimplementedMetricsServer) mustEmbedUnimplementedMetricsServer() {}
@@ -104,11 +104,11 @@ func _Metrics_StreamMetrics_Handler(srv interface{}, stream grpc.ServerStream) e
 	if err := stream.RecvMsg(m); err != nil {
 		return err
 	}
-	return srv.(MetricsServer).StreamMetrics(m, &grpc.GenericServerStream[StreamRequest, MetricsSnapshot]{ServerStream: stream})
+	return srv.(MetricsServer).StreamMetrics(m, &grpc.GenericServerStream[StreamRequest, ServerMessage]{ServerStream: stream})
 }
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
-type Metrics_StreamMetricsServer = grpc.ServerStreamingServer[MetricsSnapshot]
+type Metrics_StreamMetricsServer = grpc.ServerStreamingServer[ServerMessage]
 
 // Metrics_ServiceDesc is the grpc.ServiceDesc for Metrics service.
 // It's only intended for direct use with grpc.RegisterService,

@@ -24,7 +24,7 @@ _sym_db = _symbol_database.Default()
 
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0b\x61gent.proto\x12\x05\x61gent\"$\n\rStreamRequest\x12\x13\n\x0binterval_ms\x18\x01 \x01(\x05\"\xac\x01\n\x0fMetricsSnapshot\x12\x19\n\x11timestamp_unix_ns\x18\x01 \x01(\x03\x12\"\n\x07\x64isk_io\x18\n \x01(\x0b\x32\x11.agent.DiskIOData\x12 \n\x03\x63pu\x18\x0b \x01(\x0b\x32\x13.agent.CPUSchedData\x12\x1b\n\x03mem\x18\x0c \x01(\x0b\x32\x0e.agent.MemData\x12\x1b\n\x03net\x18\r \x01(\x0b\x32\x0e.agent.NetData\"5\n\nDiskIOData\x12\'\n\tprocesses\x18\x01 \x03(\x0b\x32\x14.agent.ProcessIOData\"\x9c\x02\n\rProcessIOData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_io_count\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x41\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32(.agent.ProcessIOData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\":\n\x0c\x43PUSchedData\x12*\n\tprocesses\x18\x01 \x03(\x0b\x32\x17.agent.ProcessSchedData\"\xa1\x02\n\x10ProcessSchedData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x15\n\rtotal_wakeups\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x44\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32+.agent.ProcessSchedData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\"^\n\x07MemData\x12*\n\x07reclaim\x18\x01 \x03(\x0b\x32\x19.agent.ProcessReclaimData\x12\'\n\x06\x61llocs\x18\x02 \x03(\x0b\x32\x17.agent.ProcessAllocData\"\xa6\x02\n\x12ProcessReclaimData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_reclaims\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x46\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32-.agent.ProcessReclaimData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\"B\n\x10ProcessAllocData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x13\n\x0b\x61lloc_count\x18\x03 \x01(\x03\"5\n\x07NetData\x12*\n\x08\x63onnects\x18\x01 \x03(\x0b\x32\x18.agent.ProcessNetConnect\"\xa4\x02\n\x11ProcessNetConnect\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_connects\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x45\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32,.agent.ProcessNetConnect.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\x32J\n\x07Metrics\x12?\n\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x16.agent.MetricsSnapshot0\x01\x42.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x0b\x61gent.proto\x12\x05\x61gent\"$\n\rStreamRequest\x12\x13\n\x0binterval_ms\x18\x01 \x01(\x05\"e\n\rServerMessage\x12*\n\x08snapshot\x18\x01 \x01(\x0b\x32\x16.agent.MetricsSnapshotH\x00\x12\x1d\n\x05\x61lert\x18\x02 \x01(\x0b\x32\x0c.agent.AlertH\x00\x42\t\n\x07payload\"\x93\x01\n\x05\x41lert\x12\x19\n\x11timestamp_unix_ns\x18\x01 \x01(\x03\x12\x11\n\tdimension\x18\x02 \x01(\t\x12\x10\n\x08severity\x18\x03 \x01(\t\x12\x11\n\trecovered\x18\x04 \x01(\x08\x12\x0f\n\x07message\x18\x05 \x01(\t\x12&\n\tprocesses\x18\x06 \x03(\x0b\x32\x13.agent.AlertProcess\"h\n\x0c\x41lertProcess\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\r\n\x05\x63ount\x18\x03 \x01(\x03\x12\x16\n\x0ep99_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x05 \x01(\x01\"\xac\x01\n\x0fMetricsSnapshot\x12\x19\n\x11timestamp_unix_ns\x18\x01 \x01(\x03\x12\"\n\x07\x64isk_io\x18\n \x01(\x0b\x32\x11.agent.DiskIOData\x12 \n\x03\x63pu\x18\x0b \x01(\x0b\x32\x13.agent.CPUSchedData\x12\x1b\n\x03mem\x18\x0c \x01(\x0b\x32\x0e.agent.MemData\x12\x1b\n\x03net\x18\r \x01(\x0b\x32\x0e.agent.NetData\"5\n\nDiskIOData\x12\'\n\tprocesses\x18\x01 \x03(\x0b\x32\x14.agent.ProcessIOData\"\x9c\x02\n\rProcessIOData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_io_count\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x41\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32(.agent.ProcessIOData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\":\n\x0c\x43PUSchedData\x12*\n\tprocesses\x18\x01 \x03(\x0b\x32\x17.agent.ProcessSchedData\"\xa1\x02\n\x10ProcessSchedData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x15\n\rtotal_wakeups\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x44\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32+.agent.ProcessSchedData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\"^\n\x07MemData\x12*\n\x07reclaim\x18\x01 \x03(\x0b\x32\x19.agent.ProcessReclaimData\x12\'\n\x06\x61llocs\x18\x02 \x03(\x0b\x32\x17.agent.ProcessAllocData\"\xa6\x02\n\x12ProcessReclaimData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_reclaims\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x46\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32-.agent.ProcessReclaimData.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\"B\n\x10ProcessAllocData\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x13\n\x0b\x61lloc_count\x18\x03 \x01(\x03\"5\n\x07NetData\x12*\n\x08\x63onnects\x18\x01 \x03(\x0b\x32\x18.agent.ProcessNetConnect\"\xa4\x02\n\x11ProcessNetConnect\x12\x0b\n\x03pid\x18\x01 \x01(\x05\x12\x0c\n\x04\x63omm\x18\x02 \x01(\t\x12\x16\n\x0etotal_connects\x18\x03 \x01(\x03\x12\x16\n\x0ep50_latency_us\x18\x04 \x01(\x01\x12\x16\n\x0ep99_latency_us\x18\x05 \x01(\x01\x12\x16\n\x0e\x61vg_latency_us\x18\x06 \x01(\x01\x12\x16\n\x0emax_latency_us\x18\x07 \x01(\x01\x12\x45\n\x0flatency_buckets\x18\x08 \x03(\x0b\x32,.agent.ProcessNetConnect.LatencyBucketsEntry\x1a\x35\n\x13LatencyBucketsEntry\x12\x0b\n\x03key\x18\x01 \x01(\t\x12\r\n\x05value\x18\x02 \x01(\x03:\x02\x38\x01\x32H\n\x07Metrics\x12=\n\rStreamMetrics\x12\x14.agent.StreamRequest\x1a\x14.agent.ServerMessage0\x01\x42.Z,github.com/S1mpleWind/sysgent/daemon/api/genb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -42,34 +42,40 @@ if not _descriptor._USE_C_DESCRIPTORS:
   _globals['_PROCESSNETCONNECT_LATENCYBUCKETSENTRY']._serialized_options = b'8\001'
   _globals['_STREAMREQUEST']._serialized_start=22
   _globals['_STREAMREQUEST']._serialized_end=58
-  _globals['_METRICSSNAPSHOT']._serialized_start=61
-  _globals['_METRICSSNAPSHOT']._serialized_end=233
-  _globals['_DISKIODATA']._serialized_start=235
-  _globals['_DISKIODATA']._serialized_end=288
-  _globals['_PROCESSIODATA']._serialized_start=291
-  _globals['_PROCESSIODATA']._serialized_end=575
-  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_start=522
-  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_end=575
-  _globals['_CPUSCHEDDATA']._serialized_start=577
-  _globals['_CPUSCHEDDATA']._serialized_end=635
-  _globals['_PROCESSSCHEDDATA']._serialized_start=638
-  _globals['_PROCESSSCHEDDATA']._serialized_end=927
-  _globals['_PROCESSSCHEDDATA_LATENCYBUCKETSENTRY']._serialized_start=522
-  _globals['_PROCESSSCHEDDATA_LATENCYBUCKETSENTRY']._serialized_end=575
-  _globals['_MEMDATA']._serialized_start=929
-  _globals['_MEMDATA']._serialized_end=1023
-  _globals['_PROCESSRECLAIMDATA']._serialized_start=1026
-  _globals['_PROCESSRECLAIMDATA']._serialized_end=1320
-  _globals['_PROCESSRECLAIMDATA_LATENCYBUCKETSENTRY']._serialized_start=522
-  _globals['_PROCESSRECLAIMDATA_LATENCYBUCKETSENTRY']._serialized_end=575
-  _globals['_PROCESSALLOCDATA']._serialized_start=1322
-  _globals['_PROCESSALLOCDATA']._serialized_end=1388
-  _globals['_NETDATA']._serialized_start=1390
-  _globals['_NETDATA']._serialized_end=1443
-  _globals['_PROCESSNETCONNECT']._serialized_start=1446
-  _globals['_PROCESSNETCONNECT']._serialized_end=1738
-  _globals['_PROCESSNETCONNECT_LATENCYBUCKETSENTRY']._serialized_start=522
-  _globals['_PROCESSNETCONNECT_LATENCYBUCKETSENTRY']._serialized_end=575
-  _globals['_METRICS']._serialized_start=1740
-  _globals['_METRICS']._serialized_end=1814
+  _globals['_SERVERMESSAGE']._serialized_start=60
+  _globals['_SERVERMESSAGE']._serialized_end=161
+  _globals['_ALERT']._serialized_start=164
+  _globals['_ALERT']._serialized_end=311
+  _globals['_ALERTPROCESS']._serialized_start=313
+  _globals['_ALERTPROCESS']._serialized_end=417
+  _globals['_METRICSSNAPSHOT']._serialized_start=420
+  _globals['_METRICSSNAPSHOT']._serialized_end=592
+  _globals['_DISKIODATA']._serialized_start=594
+  _globals['_DISKIODATA']._serialized_end=647
+  _globals['_PROCESSIODATA']._serialized_start=650
+  _globals['_PROCESSIODATA']._serialized_end=934
+  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_start=881
+  _globals['_PROCESSIODATA_LATENCYBUCKETSENTRY']._serialized_end=934
+  _globals['_CPUSCHEDDATA']._serialized_start=936
+  _globals['_CPUSCHEDDATA']._serialized_end=994
+  _globals['_PROCESSSCHEDDATA']._serialized_start=997
+  _globals['_PROCESSSCHEDDATA']._serialized_end=1286
+  _globals['_PROCESSSCHEDDATA_LATENCYBUCKETSENTRY']._serialized_start=881
+  _globals['_PROCESSSCHEDDATA_LATENCYBUCKETSENTRY']._serialized_end=934
+  _globals['_MEMDATA']._serialized_start=1288
+  _globals['_MEMDATA']._serialized_end=1382
+  _globals['_PROCESSRECLAIMDATA']._serialized_start=1385
+  _globals['_PROCESSRECLAIMDATA']._serialized_end=1679
+  _globals['_PROCESSRECLAIMDATA_LATENCYBUCKETSENTRY']._serialized_start=881
+  _globals['_PROCESSRECLAIMDATA_LATENCYBUCKETSENTRY']._serialized_end=934
+  _globals['_PROCESSALLOCDATA']._serialized_start=1681
+  _globals['_PROCESSALLOCDATA']._serialized_end=1747
+  _globals['_NETDATA']._serialized_start=1749
+  _globals['_NETDATA']._serialized_end=1802
+  _globals['_PROCESSNETCONNECT']._serialized_start=1805
+  _globals['_PROCESSNETCONNECT']._serialized_end=2097
+  _globals['_PROCESSNETCONNECT_LATENCYBUCKETSENTRY']._serialized_start=881
+  _globals['_PROCESSNETCONNECT_LATENCYBUCKETSENTRY']._serialized_end=934
+  _globals['_METRICS']._serialized_start=2099
+  _globals['_METRICS']._serialized_end=2171
 # @@protoc_insertion_point(module_scope)

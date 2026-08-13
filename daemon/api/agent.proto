@@ -6,13 +6,44 @@ option go_package = "github.com/S1mpleWind/sysgent/daemon/api/gen";
 // ── Service ──────────────────────────────────────────────────────────────────
 
 service Metrics {
-  // 服务端流式推送指标快照。每条消息包含一个或多个探针维度的聚合数据，
-  // 未来加新探针只需在 MetricsSnapshot 中增加 optional 字段。
-  rpc StreamMetrics(StreamRequest) returns (stream MetricsSnapshot);
+  // 服务端流式推送。每条 ServerMessage 要么是一个指标快照（包含一个或多个
+  // 探针维度的聚合数据），要么是一条主动异常告警（无需客户端提问）。
+  rpc StreamMetrics(StreamRequest) returns (stream ServerMessage);
 }
 
 message StreamRequest {
   int32 interval_ms = 1;  // 聚合推送间隔（毫秒）
+}
+
+// ── 流信封 ────────────────────────────────────────────────────────────────────
+
+// ServerMessage 是 StreamMetrics 的流元素：oneof 信封，一条流同时承载
+// 周期性快照与主动推送的异常告警。
+message ServerMessage {
+  oneof payload {
+    MetricsSnapshot snapshot = 1;  // 周期快照（心跳也是快照，只是可能为空）
+    Alert alert = 2;              // 主动异常告警
+  }
+}
+
+// Alert 是一条主动异常告警，由 daemon 在每个聚合 tick 的 Detector 产生。
+// 只在「正常→异常」「异常→恢复」两个转换点推送；持续异常去抖不重复推送。
+message Alert {
+  int64 timestamp_unix_ns = 1;
+  string dimension = 2;    // "io" | "cpu" | "mem" | "net"
+  string severity = 3;     // "warning" | "critical"（目前只用 warning，字段预留升级）
+  bool recovered = 4;      // true=恢复告警(无进程明细)；false=异常告警
+  string message = 5;      // daemon 预构建的中文摘要
+  repeated AlertProcess processes = 6;  // 按 P99 降序的 top-3 违规进程
+}
+
+// AlertProcess 描述告警中单个违规进程的指标。
+message AlertProcess {
+  int32 pid = 1;                    // TGID / TID
+  string comm = 2;
+  int64 count = 3;                  // 窗口内样本数
+  double p99_latency_us = 4;        // P99 延迟，微秒
+  double max_latency_us = 5;        // 最大延迟，微秒
 }
 
 // ── 系统全景快照 ──────────────────────────────────────────────────────────────
