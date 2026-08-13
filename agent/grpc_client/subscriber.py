@@ -218,29 +218,49 @@ class IOMetricsSubscriber:
             return "\n".join(lines)
 
     def get_formatted_net(self) -> str:
-        """Return current TCP connect-latency data as a formatted Markdown string.
+        """Return TCP connect-latency data as a formatted Markdown string.
+
+        Unlike IO/CPU/mem — which have continuous traffic — TCP connects are
+        bursty: a burst lasts a few hundred milliseconds, then the ring goes
+        quiet. The latest 1-second snapshot is therefore almost always empty
+        right when the agent asks. So this scans the 60s sliding window for
+        the *most recent* snapshot that carries connect data and reports its
+        age, instead of only reading the latest snapshot.
 
         Only successful client-side connects are measured (handshake time,
-        SYN sent → established). An idle system may show no connects at all —
-        that is not a fault, unlike a busy system's page-allocation counts.
+        SYN sent → established). No connects in the window at all is not a
+        fault — the caller should reproduce the slow connect, then re-query.
         """
         with self._lock:
-            if not self._latest_snapshot:
+            if not self._history:
                 return "**暂无数据**（守护进程未连接或尚未收到数据）"
 
-            snapshot = self._latest_snapshot
+            # Scan the window newest-first for the latest snapshot with data.
+            # Ties are broken by position (later = newer) when timestamps are
+            # equal or unavailable.
+            found = None
+            for snapshot in reversed(self._history):
+                if not snapshot.HasField('net'):
+                    continue
+                if snapshot.net.connects:
+                    found = snapshot
+                    break
 
-            # Extract network data from the optional NetData wrapper.
-            # When no network probe is active, HasField('net') is False.
-            if not snapshot.HasField('net'):
-                return "**暂无数据**（守护进程已连接，但无网络连接数据）"
+            if found is None:
+                return ("**暂无数据**（守护进程已连接，但最近 "
+                        f"{len(self._history)} 秒内无 TCP 建连事件）")
 
-            net_data = snapshot.net
+            # Age in whole seconds for the staleness note.
+            age_s = max(0, int((time.time_ns() - found.timestamp_unix_ns) / 1e9))
+
+            net_data = found.net
             lines = []
             lines.append("### 🌐 实时网络连接延迟概览")
             lines.append("")
-
-            lines.append("**TCP 建连延迟**")
+            if age_s <= 1:
+                lines.append("**TCP 建连延迟**（最近 1 秒内数据）")
+            else:
+                lines.append(f"**TCP 建连延迟**（约 {age_s} 秒前的最近建连数据）")
             lines.append(
                 "| 进程 | PID | 建连次数 | P50(μs) | P99(μs) | "
                 "平均(μs) | 最大(μs) | 延迟分布 |"
@@ -249,19 +269,16 @@ class IOMetricsSubscriber:
                 "|------|-----|----------|---------|---------|"
                 "---------|---------|---------|"
             )
-            if not net_data.connects:
-                lines.append("| （窗口内无 TCP 建连事件） |")
-            else:
-                for proc in net_data.connects:
-                    buckets_str = " ".join(
-                        [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
-                    )
-                    lines.append(
-                        f"| {proc.comm} | {proc.pid} | {proc.total_connects} | "
-                        f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
-                        f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
-                        f"{buckets_str} |"
-                    )
+            for proc in net_data.connects:
+                buckets_str = " ".join(
+                    [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
+                )
+                lines.append(
+                    f"| {proc.comm} | {proc.pid} | {proc.total_connects} | "
+                    f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
+                    f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
+                    f"{buckets_str} |"
+                )
 
             return "\n".join(lines)
 
