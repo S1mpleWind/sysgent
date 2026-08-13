@@ -134,7 +134,9 @@ def run_diagnosis(
         try:
             response = call_llm_with_tools(client, model, conversation, tools)
         except Exception as e:
-            print(f"\n[Agent Error]: LLM call failed: {e}")
+            # flush=True: run_diagnosis may run in the alert-diagnosis thread,
+            # where a block-buffered stdout would hide the error until exit.
+            print(f"\n[Agent Error]: LLM call failed: {e}", flush=True)
             return
 
         if response.tool_calls:
@@ -163,7 +165,7 @@ def run_diagnosis(
                     arguments = json.loads(tool_call.function.arguments)
                 except json.JSONDecodeError:
                     arguments = {}
-                print(f"  [Agent 调用工具: {tool_name}]")
+                print(f"  [Agent 调用工具: {tool_name}]", flush=True)
                 result = execute_tool(tool_name, arguments, subscriber)
                 conversation.append({
                     "role": "tool",
@@ -173,7 +175,7 @@ def run_diagnosis(
             # Continue loop so LLM can use the tool results
         else:
             # LLM gave final answer
-            print(f"\n[Agent]:\n{response.content}\n")
+            print(f"\n[Agent]:\n{response.content}\n", flush=True)
             conversation.append({
                 "role": "assistant",
                 "content": response.content,
@@ -182,7 +184,7 @@ def run_diagnosis(
 
     # All turns used without a final answer
     if response and response.content:
-        print(f"\n[Agent]:\n{response.content}\n")
+        print(f"\n[Agent]:\n{response.content}\n", flush=True)
         conversation.append({
             "role": "assistant",
             "content": response.content,
@@ -222,14 +224,17 @@ def main():
     _alert_diagnosis_lock = threading.Lock()
 
     def handle_alert(alert):
-        print(subscriber.format_alert(alert))
+        # flush=True: this runs on the receiver thread, asynchronously from the
+        # REPL's input(). With redirected stdout the banner would otherwise sit
+        # in the block buffer until the next input() flush.
+        print(subscriber.format_alert(alert), flush=True)
         if alert.recovered:
             return  # recovery alerts are informational — no diagnosis needed
         if os.environ.get("ALERT_AUTO_DIAGNOSE", "1").lower() in ("0", "false", "no"):
-            print("[System] ALERT_AUTO_DIAGNOSE 已关闭，跳过自动诊断")
+            print("[System] ALERT_AUTO_DIAGNOSE 已关闭，跳过自动诊断", flush=True)
             return
         if not _alert_diagnosis_lock.acquire(blocking=False):
-            print("[System] 已有诊断进行中，跳过本次自动诊断")
+            print("[System] 已有诊断进行中，跳过本次自动诊断", flush=True)
             return
 
         def _diag():
