@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	pb "github.com/S1mpleWind/sysgent/daemon/api/gen"
+	"github.com/S1mpleWind/sysgent/daemon/pkg/alerting"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/cpusched"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/diskio"
 	"github.com/S1mpleWind/sysgent/daemon/pkg/memalloc"
@@ -103,6 +104,10 @@ type metricsServer struct {
 
 	mu       sync.RWMutex
 	snapshot *pb.MetricsSnapshot // latest fully aggregated snapshot
+
+	subsMu  sync.Mutex
+	subs    map[int64]chan *pb.Alert // alert channels of connected clients
+	nextSub int64
 }
 
 // SetSnapshot atomically replaces the latest snapshot.
@@ -112,38 +117,109 @@ func (s *metricsServer) SetSnapshot(snap *pb.MetricsSnapshot) {
 	s.snapshot = snap
 }
 
-// StreamMetrics implements the server-streaming RPC. It sends the latest
-// aggregated snapshot at the interval requested by the client.
+// register adds a subscriber and returns its id and alert channel.
+func (s *metricsServer) register() (int64, chan *pb.Alert) {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	s.nextSub++
+	id := s.nextSub
+	ch := make(chan *pb.Alert, 16)
+	if s.subs == nil {
+		s.subs = make(map[int64]chan *pb.Alert)
+	}
+	s.subs[id] = ch
+	return id, ch
+}
+
+// unregister removes a subscriber and closes its channel. It holds subsMu, as
+// does Broadcast, so a closed channel is never sent to.
+func (s *metricsServer) unregister(id int64) {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	if ch, ok := s.subs[id]; ok {
+		delete(s.subs, id)
+		close(ch)
+	}
+}
+
+// Broadcast delivers an alert to every subscriber. Called from the ticker
+// goroutine; sends are non-blocking so a slow consumer drops alerts rather
+// than stalling the tick. Never calls stream.Send (the handler owns the stream).
+func (s *metricsServer) Broadcast(a *pb.Alert) {
+	s.subsMu.Lock()
+	defer s.subsMu.Unlock()
+	for _, ch := range s.subs {
+		select {
+		case ch <- a:
+		default:
+		}
+	}
+}
+
+// StreamMetrics implements the server-streaming RPC. It pushes snapshots on the
+// client-requested interval and forwards any anomaly alerts the ticker
+// broadcasts, on the same oneof-enveloped stream.
 func (s *metricsServer) StreamMetrics(req *pb.StreamRequest, stream pb.Metrics_StreamMetricsServer) error {
 	interval := time.Duration(req.IntervalMs) * time.Millisecond
 	if interval <= 0 {
 		interval = aggregationTick
 	}
+	id, alertCh := s.register()
+	defer s.unregister(id)
 	log.Printf("gRPC client connected, interval=%v", interval)
+
+	send := func(msg *pb.ServerMessage) error {
+		if err := stream.Send(msg); err != nil {
+			log.Printf("gRPC send error: %v", err)
+			return err
+		}
+		return nil
+	}
+
+	// Send the first frame immediately (matching the old "first send on
+	// connect" behaviour), then let the ticker drive the cadence.
+	s.mu.RLock()
+	first := s.snapshot
+	s.mu.RUnlock()
+	if first == nil {
+		first = &pb.MetricsSnapshot{TimestampUnixNs: time.Now().UnixNano()}
+	}
+	if err := send(&pb.ServerMessage{
+		Payload: &pb.ServerMessage_Snapshot{Snapshot: first},
+	}); err != nil {
+		return err
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-stream.Context().Done():
 			log.Println("gRPC client disconnected")
 			return nil
-		default:
+
+		case <-ticker.C:
 			s.mu.RLock()
 			snap := s.snapshot
 			s.mu.RUnlock()
-
 			if snap == nil {
-				// Send an empty heartbeat when no data is ready yet.
-				_ = stream.Send(&pb.MetricsSnapshot{
-					TimestampUnixNs: time.Now().UnixNano(),
-				})
-			} else {
-				if err := stream.Send(snap); err != nil {
-					log.Printf("gRPC send error: %v", err)
-					return err
-				}
+				// Empty snapshot heartbeat — stays a snapshot wrapper so the
+				// client's "no data yet" contract (HasField('snapshot')) holds.
+				snap = &pb.MetricsSnapshot{TimestampUnixNs: time.Now().UnixNano()}
+			}
+			if err := send(&pb.ServerMessage{
+				Payload: &pb.ServerMessage_Snapshot{Snapshot: snap},
+			}); err != nil {
+				return err
 			}
 
-			time.Sleep(interval)
+		case alert := <-alertCh:
+			if err := send(&pb.ServerMessage{
+				Payload: &pb.ServerMessage_Alert{Alert: alert},
+			}); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -231,6 +307,10 @@ func main() {
 	ticker := time.NewTicker(aggregationTick)
 	defer ticker.Stop()
 
+	// Active anomaly detector. Evaluates each assembled snapshot and
+	// broadcasts transition alerts to connected clients without a query.
+	detector := alerting.New(nil)
+
 	go func() {
 		for range ticker.C {
 			if shutdown.Load() {
@@ -312,6 +392,12 @@ func main() {
 			}
 
 			srv.SetSnapshot(snap)
+
+			// Detect anomalies on the assembled snapshot and push transition
+			// alerts to all connected clients (no client query required).
+			for _, a := range detector.Evaluate(snap) {
+				srv.Broadcast(a)
+			}
 		}
 	}()
 
