@@ -164,10 +164,14 @@ int trace_conn_state(struct inet_sock_set_state_ctx *ctx)
 
             /* Target identity comes straight from this socket's state change
              * (the ctx always carries the address the socket is connecting
-             * to). Convert network order → host order (__builtin_bswap keeps
-             * the vendored bpf_helpers.h minimal). daddr is u32, so IPv6
-             * targets keep only their low 32 bits. */
-            event.dport = __builtin_bswap16(ctx->dport);
+             * to). Byte order differs per field, verified against the live
+             * tracepoint: the sock/inet_sock_set_state TP_fast_assign applies
+             * ntohs() to sport/dport (so dport is ALREADY host order — do NOT
+             * bswap16 it, the double swap shows up as a wrong port), while
+             * saddr/daddr are copied raw in network byte order and must be
+             * bswapped (daddr is u32, so IPv6 targets keep only their low 32
+             * bits). __builtin_bswap keeps the vendored bpf_helpers.h minimal. */
+            event.dport = ctx->dport;
             event.family = ctx->family;
             event.daddr = __builtin_bswap32(ctx->daddr);
 
