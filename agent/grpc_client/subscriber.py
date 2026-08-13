@@ -1,4 +1,6 @@
 """gRPC subscriber that receives IO latency metrics from the daemon."""
+import socket
+import struct
 import threading
 import time
 from collections import deque
@@ -10,6 +12,19 @@ from agent.grpc_client import agent_pb2_grpc
 
 _RECONNECT_DELAY_SEC = 2.0   # delay between reconnection attempts
 _MAX_RECONNECT_DELAY = 30.0  # never wait longer than this between retries
+
+
+def _format_target(proc) -> str:
+    """Render a connect's target address from the host-order uint32.
+
+    target_addr is the target IPv4 address (host order); for IPv6 targets the
+    eBPF probe only preserves the low 32 bits, so annotate those rows to keep
+    the agent honest about the limitation instead of implying a full address.
+    """
+    addr = socket.inet_ntoa(struct.pack(">I", proc.target_addr))
+    if proc.target_family == 10:  # AF_INET6 → only low 32 bits captured
+        return f"{addr} [v6低32位]"
+    return addr
 
 
 class IOMetricsSubscriber:
@@ -242,12 +257,20 @@ class IOMetricsSubscriber:
         bursty: a burst lasts a few hundred milliseconds, then the ring goes
         quiet. The latest 1-second snapshot is therefore almost always empty
         right when the agent asks. So this scans the 60s sliding window for
-        the *most recent* snapshot that carries connect data and reports its
-        age, instead of only reading the latest snapshot.
+        the *most recent* snapshot that carries connect data (successful
+        connects OR failed-connect counts) and reports its age, instead of only
+        reading the latest snapshot.
 
-        Only successful client-side connects are measured (handshake time,
-        SYN sent → established). No connects in the window at all is not a
-        fault — the caller should reproduce the slow connect, then re-query.
+        Successful connects are grouped by "process × target address" — each
+        row is one (process, target), so the target column shows what the
+        process was connecting to. Failed connects (SYN sent but never
+        established: refused / timeout) are carried as a separate in-kernel
+        counter and rendered in a trailing section only when non-empty, so a
+        healthy system doesn't show an empty failure table.
+
+        Only successful client-side connects are timed. No connects in the
+        window at all is not a fault — the caller should reproduce the slow
+        connect, then re-query.
         """
         with self._lock:
             if not self._history:
@@ -255,18 +278,19 @@ class IOMetricsSubscriber:
 
             # Scan the window newest-first for the latest snapshot with data.
             # Ties are broken by position (later = newer) when timestamps are
-            # equal or unavailable.
+            # equal or unavailable. A snapshot counts even with failures-only —
+            # a burst of refused connects is exactly the case worth reporting.
             found = None
             for snapshot in reversed(self._history):
                 if not snapshot.HasField('net'):
                     continue
-                if snapshot.net.connects:
+                if snapshot.net.connects or snapshot.net.failures:
                     found = snapshot
                     break
 
             if found is None:
                 return ("**暂无数据**（守护进程已连接，但最近 "
-                        f"{len(self._history)} 秒内无 TCP 建连事件）")
+                        f"{len(self._history)} 秒内无 TCP 建连或失败事件）")
 
             # Age in whole seconds for the staleness note.
             age_s = max(0, int((time.time_ns() - found.timestamp_unix_ns) / 1e9))
@@ -280,23 +304,35 @@ class IOMetricsSubscriber:
             else:
                 lines.append(f"**TCP 建连延迟**（约 {age_s} 秒前的最近建连数据）")
             lines.append(
-                "| 进程 | PID | 建连次数 | P50(μs) | P99(μs) | "
-                "平均(μs) | 最大(μs) | 延迟分布 |"
+                "| 进程 | PID | 目标地址 | 端口 | 建连次数 | P50(μs) | "
+                "P99(μs) | 平均(μs) | 最大(μs) | 延迟分布 |"
             )
             lines.append(
-                "|------|-----|----------|---------|---------|"
-                "---------|---------|---------|"
+                "|------|-----|----------|------|----------|---------|"
+                "---------|---------|---------|---------|"
             )
+            if not net_data.connects:
+                lines.append("| （窗口内无成功建连） |")
             for proc in net_data.connects:
                 buckets_str = " ".join(
                     [f"{k}:{v}" for k, v in proc.latency_buckets.items()]
                 )
                 lines.append(
-                    f"| {proc.comm} | {proc.pid} | {proc.total_connects} | "
+                    f"| {proc.comm} | {proc.pid} | {_format_target(proc)} | "
+                    f"{proc.target_port} | {proc.total_connects} | "
                     f"{proc.p50_latency_us:.1f} | {proc.p99_latency_us:.1f} | "
                     f"{proc.avg_latency_us:.1f} | {proc.max_latency_us:.1f} | "
                     f"{buckets_str} |"
                 )
+
+            # ── Failed-connect counts (CounterProbe path, window-scoped) ─────
+            if net_data.failures:
+                lines.append("")
+                lines.append("**失败建连计数**（窗口内失败连接：拒绝/超时等）")
+                lines.append("| 进程 | PID | 失败次数 |")
+                lines.append("|------|-----|----------|")
+                for f in net_data.failures:
+                    lines.append(f"| {f.comm} | {f.pid} | {f.failed_connects} |")
 
             return "\n".join(lines)
 
